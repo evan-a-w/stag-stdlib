@@ -1,0 +1,57 @@
+module D = Core.Doubly_linked
+
+type t = {closed : ptr[bool]; actions : D.t[Task.action]}
+
+let create (_ : unit) = {closed = Ptr.make false; actions = D.create ()}
+
+let is_closed (scope : t) = scope.closed.*
+
+let attach (scope : t) action =
+  match is_closed scope with
+  | true ->
+    action ();
+    Task.noop
+  | false ->
+    let h = D.push_front scope.actions action in
+    fun (_ : unit) -> match D.remove h with None | Some _ -> ()
+
+let on_close scope action =
+  let _ = attach scope action in
+  ()
+
+let close (scope : t) =
+  scope.closed.* <- true;
+  let drain first =
+    match D.pop_front scope.actions with
+    | None ->
+      (match first with
+       | None -> ()
+       | Some e -> raise e)
+    | Some action ->
+      match action () with
+      | () -> drain first
+      | exception e ->
+        match first with
+        | None -> drain (Some e)
+        | Some _ -> drain first
+  in
+  drain None
+
+let start scope schedule job finish =
+  match is_closed scope with
+  | true -> ()
+  | false ->
+    let detach = Ptr.make Task.noop in
+    let enqueue action =
+      schedule
+        (fun (_ : unit) ->
+           match action () with
+           | () -> ()
+           | exception e ->
+             detach.* ();
+             raise e)
+    in
+    let stop =
+      Task.start enqueue job (fun value -> detach.* (); finish value)
+    in
+    detach.* <- attach scope stop

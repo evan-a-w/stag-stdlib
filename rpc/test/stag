@@ -1,0 +1,1 @@
+(test (name rpc_test) (libraries rpc))

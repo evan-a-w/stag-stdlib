@@ -1,0 +1,6 @@
+type t
+val create : unit -> t
+val is_closed : t -> bool
+val on_close : t -> Task.action -> unit
+val close : t -> unit
+val start : t -> Task.schedule -> (unit =[Task.wait]=> 'a)['k] -> ('a -> unit) -> unit

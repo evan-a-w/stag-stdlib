@@ -1,0 +1,19 @@
+module Q = Core.Queue
+
+type t = Q.t[Task.action]
+
+let create (_ : unit) : t = Q.create ()
+
+let schedule (queue : t) action = Q.enqueue queue action
+
+let step (queue : t) =
+  match Q.dequeue queue with
+  | None -> false
+  | Some action ->
+    action ();
+    true
+
+let drain queue =
+  match step queue with
+  | true -> drain queue
+  | false -> ()

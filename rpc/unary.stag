@@ -1,0 +1,48 @@
+module Codec = Serialization.Codec
+
+module Task = Async.Task
+
+type endpoint['a, 'b] = {
+  path : string;
+  request : Codec.t['a];
+  response : Codec.t['b];
+}
+
+type error =
+  | Transport of string
+  | Unknown_endpoint
+  | Bad_request of string
+  | Bad_response of string
+  | Rejected of string
+
+type transport = string -> string -> Task.operation[result[string, error]]
+
+let call (send : transport) (ep : endpoint['a, 'b]) (input : 'a) =
+  fun (_ : unit) =>
+    let body = ep.request.encode input in
+    match yield_from (Task.await (send ep.path body)) () with
+    | Error e -> Error e
+    | Ok bytes ->
+      match ep.response.decode bytes with
+      | Error message -> Error (Bad_response message)
+      | Ok value -> Ok value
+
+let serve schedule (ep : endpoint['a, 'b]) handle : transport =
+  fun path body reply ->
+    match String.equal path ep.path with
+    | false ->
+      reply (Error Unknown_endpoint);
+      Task.noop
+    | true ->
+      match ep.request.decode body with
+      | Error message ->
+        reply (Error (Bad_request message));
+        Task.noop
+      | Ok input ->
+        Task.start
+          schedule
+          (handle input)
+          (fun result ->
+             match result with
+             | Error message -> reply (Error (Rejected message))
+             | Ok output -> reply (Ok (ep.response.encode output)))

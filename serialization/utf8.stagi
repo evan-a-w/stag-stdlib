@@ -1,0 +1,4 @@
+type t
+val of_bytes : string -> result[t, string]
+val to_bytes : t -> string
+val codec : Codec.t[t]

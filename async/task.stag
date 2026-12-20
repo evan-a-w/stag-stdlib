@@ -1,0 +1,70 @@
+type action = unit -> unit
+type schedule = action -> unit
+type wait = action -> action
+type operation['a] = ('a -> unit) -> action
+
+let noop (_ : unit) = ()
+
+(* A driver must enqueue the continuation, never invoke it inline. *)
+let start (schedule : schedule) (job : (unit =[wait]=> 'a)['k]) finish =
+  let frame = Ptr.make job in
+  let active = Ptr.make true in
+  let cleanup = Ptr.make noop in
+  let step (_ : unit) =
+    match active.* with
+    | false -> ()
+    | true ->
+      cleanup.* <- noop;
+      match resume frame () with
+      | Return value ->
+        (match active.* with
+         | true ->
+           active.* <- false;
+           finish value
+         | false -> ())
+      | Yield subscribe ->
+        let waiting = Ptr.make true in
+        let wake (_ : unit) =
+          match (active.*, waiting.*) with
+          | true, true ->
+            waiting.* <- false;
+            cleanup.* <- noop;
+            schedule step
+          | _ -> ()
+        in
+        let cancel =
+          match active.* with
+          | true -> subscribe wake
+          | false -> noop
+        in
+        match (active.*, waiting.*) with
+        | true, true -> cleanup.* <- cancel
+        | false, true -> cancel ()
+        | _ -> ()
+  in
+  schedule step;
+  fun (_ : unit) ->
+    match active.* with
+    | false -> ()
+    | true ->
+      active.* <- false;
+      let cancel = cleanup.* in
+      cleanup.* <- noop;
+      cancel ()
+
+let await (op : operation['a]) =
+  fun (_ : unit) =>
+    let result = Ptr.make None in
+    let subscribe (wake : action) =
+      op
+        (fun value ->
+           match result.* with
+           | Some _ -> ()
+           | None ->
+             result.* <- Some value;
+             wake ())
+    in
+    yield subscribe;
+    match result.* with
+    | Some value -> value
+    | None -> raise (Failure "resumed without completion")

@@ -1,0 +1,77 @@
+module M = Async.Manual
+
+module T = Async.Task
+
+module S = Async.Scope
+
+let%expect_test "two suspensions, synchronous duplicate completion and FIFO order" =
+  let q = M.create () in
+  let op done_ =
+    done_ 4;
+    done_ 9;
+    T.noop
+  in
+  let job =
+    fun (_ : unit) =>
+      let a = yield_from (T.await op) () in
+      let b = yield_from (T.await op) () in
+      Int.add a b
+  in
+  let cancel =
+    T.start (M.schedule q) job (fun n -> print_endline (Int.to_string n))
+  in
+  M.schedule q (fun (_ : unit) -> print_endline "other");
+  M.drain q;
+  cancel ();
+  [%expect {|
+    other
+    8 |}]
+
+let%expect_test "close cancels outstanding operations once and ignores late results" =
+  let q = M.create () in
+  let scope = S.create () in
+  let reply = Ptr.make T.noop in
+  let op done_ =
+    reply.* <- done_;
+    fun (_ : unit) -> print_endline "cancel"
+  in
+  S.start
+    scope
+    (M.schedule q)
+    (T.await op)
+    (fun (_ : unit) -> print_endline "late");
+  M.drain q;
+  S.close scope;
+  S.close scope;
+  reply.* ();
+  M.drain q;
+  [%expect {| cancel |}]
+
+let%expect_test "release in reverse order even when one cleanup fails" =
+  let scope = S.create () in
+  S.on_close scope (fun (_ : unit) -> print_endline "released");
+  S.on_close scope (fun (_ : unit) -> raise (Failure "cleanup"));
+  (match S.close scope with
+   | () -> ()
+   | exception Failure text -> print_endline text);
+  S.on_close scope (fun (_ : unit) -> print_endline "already closed");
+  [%expect {|
+    released
+    cleanup
+    already closed |}]
+
+let%expect_test "close from a running coroutine suppresses its own completion" =
+  let q = M.create () in
+  let scope = S.create () in
+  let job =
+    fun (_ : unit) =>
+      print_endline "closing";
+      S.close scope
+  in
+  S.start
+    scope
+    (M.schedule q)
+    job
+    (fun (_ : unit) -> print_endline "unexpected");
+  M.drain q;
+  [%expect {| closing |}]

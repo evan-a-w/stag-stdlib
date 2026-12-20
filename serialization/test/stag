@@ -1,0 +1,1 @@
+(test (name serialization_test) (libraries serialization))

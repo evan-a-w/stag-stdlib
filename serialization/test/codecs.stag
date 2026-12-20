@@ -1,0 +1,46 @@
+module C = Serialization.Codec
+
+module U = Serialization.Utf8
+
+type%apply.Core.Sexp.derive_decl sample = {n : int; label : string}
+
+let%expect_test "derived codec round trip and schema errors" =
+  let codec : C.t[sample] = C.sexp () in
+  let show bytes =
+    match codec.decode bytes with
+    | Ok value -> print_endline value.label
+    | Error _ -> print_endline "invalid"
+  in
+  show (codec.encode {n = 3; label = "é 🌐"});
+  show "(";
+  show "((n 1))";
+  [%expect {|
+    é 🌐
+    invalid
+    invalid |}]
+
+let%expect_test "UTF-8 scalar boundaries" =
+  let check codes =
+    let bytes =
+      Core.String.of_list (Core.List.map Core.Char.of_code_exn codes)
+    in
+    match U.codec.decode bytes with
+    | Error _ -> print_string "-"
+    | Ok value ->
+      match String.equal (U.codec.encode value) bytes with
+      | true -> print_string "+"
+      | false -> raise (Failure "changed bytes")
+  in
+  check [];
+  check [0; 127; 194; 128; 223; 191];
+  check [224; 160; 128; 237; 159; 191];
+  check [240; 144; 128; 128; 244; 143; 191; 191];
+  check [128];
+  check [192; 128];
+  check [224; 159; 191];
+  check [237; 160; 128];
+  check [240; 128; 128; 128];
+  check [244; 144; 128; 128];
+  check [245; 128; 128; 128];
+  check [226; 130];
+  [%expect {| ++++-------- |}]

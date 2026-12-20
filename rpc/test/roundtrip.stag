@@ -1,0 +1,68 @@
+module U = Rpc.Unary
+
+module T = Async.Task
+
+module M = Async.Manual
+
+module C = Serialization.Codec
+
+type%apply.Core.Sexp.derive_decl input = {x : int; y : int}
+
+let add : U.endpoint[input, int] =
+  {path = "/add"; request = C.sexp (); response = C.sexp ()}
+
+let%expect_test "typed RPC suspends client until server replies" =
+  let queue = M.create () in
+  let schedule = M.schedule queue in
+  let handle (v : input) =
+    fun (_ : unit) =>
+      print_endline "server";
+      Ok (Int.add v.x v.y)
+  in
+  let send = U.serve schedule add handle in
+  let stop =
+    T.start
+      schedule
+      (U.call send add {x = 2; y = 3})
+      (fun reply ->
+         match reply with
+         | Ok n -> print_endline (Int.to_string n)
+         | Error _ -> raise (Failure "call failed"))
+  in
+  print_endline "queued";
+  M.drain queue;
+  stop ();
+  [%expect {|
+    queued
+    server
+    5 |}]
+
+let%expect_test "wire failures stay distinct from service rejection" =
+  let q = M.create () in
+  let schedule = M.schedule q in
+  let show result =
+    match result with
+    | Error (U.Bad_request _) -> print_endline "request"
+    | Error (U.Bad_response _) -> print_endline "response"
+    | Error (U.Rejected reason) -> print_endline reason
+    | Error (U.Transport reason) -> print_endline reason
+    | Error U.Unknown_endpoint -> print_endline "path"
+    | Ok _ -> raise (Failure "unexpected success")
+  in
+  let handle _ = fun (_ : unit) => Error "denied" in
+  let server = U.serve schedule add handle in
+  let _ = server "/missing" "" show in
+  let _ = server "/add" "bad" show in
+  let run send =
+    let _ = T.start schedule (U.call send add {x = 0; y = 0}) show in
+    M.drain q
+  in
+  run server;
+  run (fun _ _ reply -> reply (Ok "bad"); T.noop);
+  run (fun _ _ reply -> reply (Error (U.Transport "offline")); T.noop);
+  [%expect {|
+    path
+    request
+    denied
+    response
+    offline |}]

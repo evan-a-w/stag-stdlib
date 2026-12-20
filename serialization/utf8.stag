@@ -1,0 +1,47 @@
+type t = string
+
+let to_bytes (text : t) = text
+
+(* RFC 3629. The second byte rules exclude overlong encodings, surrogates
+   and scalar values above U+10FFFF. *)
+let of_bytes bytes =
+  let size = String.length bytes in
+  let byte i = Char.code (String.get bytes i) in
+  let invalid i =
+    Error (String.append "Invalid UTF-8 at byte " (Int.to_string i))
+  in
+  let scan i remaining low high =
+    match (Int.equal i size, remaining) with
+    | true, 0 -> Ok bytes
+    | true, _ -> invalid i
+    | false, _ ->
+      let c = byte i in
+      let next = Int.add i 1 in
+      match remaining with
+      | 0 ->
+        (match Int.div c 16 with
+         | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 -> scan next 0 0 0
+         | 12 | 13 ->
+           (match c with
+            | 192 | 193 -> invalid i
+            | _ -> scan next 1 128 191)
+         | 14 ->
+           (match c with
+            | 224 -> scan next 2 160 191
+            | 237 -> scan next 2 128 159
+            | _ -> scan next 2 128 191)
+         | 15 ->
+           (match c with
+            | 240 -> scan next 3 144 191
+            | 241 | 242 | 243 -> scan next 3 128 191
+            | 244 -> scan next 3 128 143
+            | _ -> invalid i)
+         | _ -> invalid i)
+      | _ ->
+        match (Int.lt c low, Int.gt c high) with
+        | false, false -> scan next (Int.sub remaining 1) 128 191
+        | _ -> invalid i
+  in
+  scan 0 0 0 0
+
+let codec : Codec.t[t] = {encode = to_bytes; decode = of_bytes}

@@ -1,0 +1,15 @@
+module S = Core.Sexp
+
+type t['a] = {encode : 'a -> string; decode : string -> result['a, string]}
+
+let sexp {C : S.Sexp} (_ : unit) : t[C.t] =
+  let encode (value : C.t) = S.to_string (C.to_sexp value) in
+  let decode bytes : result[C.t, string] =
+    match S.of_string bytes with
+    | Error e -> Error (S.Parse_error.to_string e)
+    | Ok tree ->
+      match C.of_sexp tree with
+      | Ok value -> Ok value
+      | Error e -> Error (S.Of_sexp_error.to_string e)
+  in
+  {encode = encode; decode = decode}
