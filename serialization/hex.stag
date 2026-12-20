@@ -1,0 +1,40 @@
+let digits = "0123456789abcdef"
+
+let encode bytes =
+  Core.String.init
+    (Int.mul (String.length bytes) 2)
+    (fun i ->
+       let byte = Char.code (String.get bytes (Int.div i 2)) in
+       let digit =
+         match Int.rem i 2 with
+         | 0 -> Int.div byte 16
+         | _ -> Int.rem byte 16
+       in
+       String.get digits digit)
+
+let digit c =
+  let n = Char.code c in
+  match (Int.ge n 48, Int.le n 57) with
+  | true, true -> Int.sub n 48
+  | _ ->
+    match (Int.ge n 97, Int.le n 102) with
+    | true, true -> Int.sub n 87
+    | _ -> raise (Failure "invalid hex digit")
+
+let decode bytes =
+  match Int.rem (String.length bytes) 2 with
+  | 0 ->
+    (match
+       Core.String.init
+         (Int.div (String.length bytes) 2)
+         (fun i ->
+            let pos = Int.mul i 2 in
+            let hi = digit (String.get bytes pos) in
+            let lo = digit (String.get bytes (Int.add pos 1)) in
+            Core.Char.of_code_exn (Int.add (Int.mul hi 16) lo))
+     with
+     | value -> Ok value
+     | exception Failure message -> Error message)
+  | _ -> Error "odd hex length"
+
+let codec : Codec.t[string] = {encode = encode; decode = decode}

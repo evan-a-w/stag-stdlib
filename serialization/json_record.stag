@@ -1,0 +1,133 @@
+module J = Json
+
+module E = Stag.Expr
+
+exception Field_error of string
+
+module type Field = sig
+  type t
+  val write : t -> J.t
+  val read : J.t -> t
+end
+
+implicit module Text : Field with type t = string = struct
+  type t = string
+
+  let write s = J.Text s
+
+  let read json =
+    match json with
+    | J.Text s -> s
+    | _ -> raise (Field_error "expected string")
+end
+
+implicit module Integer : Field with type t = int = struct
+  type t = int
+
+  let write n = J.Number (Int.to_string n)
+
+  let read json =
+    match json with
+    | J.Number token ->
+      (match Core.Int.of_string token with
+       | Some n -> n
+       | None -> raise (Field_error "expected signed 64-bit integer"))
+    | _ -> raise (Field_error "expected integer")
+end
+
+implicit module Boolean : Field with type t = bool = struct
+  type t = bool
+
+  let write b = J.Bool b
+
+  let read json =
+    match json with
+    | J.Bool b -> b
+    | _ -> raise (Field_error "expected boolean")
+end
+
+implicit module Items {F : Field} : Field with type t = list[F.t] = struct
+  type t = list[F.t]
+
+  let write xs = J.Array (Core.List.map F.write xs)
+
+  let read json =
+    match json with
+    | J.Array xs ->
+      Core.List.mapi
+        (fun i x ->
+           match F.read x with
+           | value -> value
+           | exception Field_error reason ->
+             raise
+               (Field_error
+                  (String.concat "" ["["; Int.to_string i; "] "; reason])))
+        xs
+    | _ -> raise (Field_error "expected array")
+end
+
+let encode {F : Field} (value : F.t) = F.write value
+
+let decode {F : Field} key fields : F.t =
+  let fail reason = raise (Field_error (String.concat "" [key; " "; reason])) in
+  match Core.Map.find String.compare fields key with
+  | None -> fail "is missing"
+  | Some json ->
+    match F.read json with
+    | value -> value
+    | exception Field_error reason -> fail reason
+
+let make write read =
+  let encode value = J.Object (write value) in
+  let decode_value json =
+    match json with
+    | J.Object fields ->
+      (let add table pair =
+         match pair with
+         | key, value -> Core.Map.add String.compare table key value
+       in
+       let table = Core.List.fold_left add Core.Map.empty fields in
+       match read table with
+       | value -> Ok value
+       | exception Field_error reason -> Error reason)
+    | _ -> Error "expected object"
+  in
+  Codec.convert J.codec encode decode_value
+
+let derive ty =
+  let invalid (_ : unit) = raise (Failure "expected a concrete record type") in
+  let decl =
+    match Stag.Type.expr ty with
+    | Stag.Type_expr.Con (Stag.Path.Ref r, []) ->
+      (match Stag.Type.decl r with
+       | Some d -> d
+       | None -> invalid ())
+    | _ -> invalid ()
+  in
+  match decl.kind with
+  | Stag.Type.Kind.Record fields ->
+    let write field =
+      match field with
+      | ref, _ ->
+        let value = E.Field (Ptr.make (E.var "row", Stag.Path.Ref ref)) in
+        E.Tuple [
+          E.string (Stag.Field_ref.name ref);
+          E.apply (E.var ".Serialization.Json_record.encode") [value];
+        ]
+    in
+    let read field =
+      match field with
+      | ref, _ ->
+        let key = E.string (Stag.Field_ref.name ref) in
+        (Stag.Path.Ref ref,
+         E.apply
+           (E.var ".Serialization.Json_record.decode")
+           [key; E.var "fields"])
+    in
+    E.apply
+      (Stag.Code.erase .< make >.)
+      [
+        E.fun_ ["row"] (E.list (Core.List.map write fields));
+        E.fun_ ["fields"] (E.Record (Core.List.map read fields));
+      ]
+  | _ -> invalid ()

@@ -1,6 +1,6 @@
 # Stag standard library
 
-This repository houses the portable Stag libraries. HTTP and browser code
+This repository houses the Stag libraries and native I/O driver. HTTP and browser code
 live in [stag-web](https://github.com/evan-a-w/stag-web).
 [Vision](https://github.com/evan-a-w/vision) uses both.
 
@@ -8,9 +8,10 @@ live in [stag-web](https://github.com/evan-a-w/stag-web).
 | --- | --- |
 | [stdlib/prelude](stdlib/prelude) | Language prelude |
 | [stdlib/core](stdlib/core) | Collections, strings, S-expressions and derivation |
-| [async](async) | Coroutine scheduler, deterministic queue and cancellation scopes |
-| [serialization](serialization) | Typed codecs and UTF-8 validation |
-| [rpc](rpc) | Transport-independent unary RPC |
+| [async](async) | Coroutines, channels, clocks and cancellation scopes |
+| [serialization](serialization) | S-expressions, JSON, UTF-8 and binary framing |
+| [rpc](rpc) | Typed endpoints, routing and snapshot subscriptions |
+| [native](native) | POSIX readiness loop, timers, TCP and asynchronous file I/O |
 
 The prelude and Core sources were imported unchanged from
 [Stag 355ac33a](https://github.com/evan-a-w/stag/tree/355ac33affecd0463ac12f87cc7047588955680f/stdlib).

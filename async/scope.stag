@@ -55,3 +55,39 @@ let start scope schedule job finish =
       Task.start enqueue job (fun value -> detach.* (); finish value)
     in
     detach.* <- attach scope stop
+
+let both schedule left right =
+  let subscribe done_ =
+    let scope = create () in
+    let a = Ptr.make None in
+    let b = Ptr.make None in
+    let settle (_ : unit) =
+      match (a.*, b.*) with
+      | Some x, Some y ->
+        close scope;
+        done_ (Ok (x, y))
+      | _ -> ()
+    in
+    let enqueue action =
+      schedule
+        (fun (_ : unit) ->
+           match action () with
+           | () -> ()
+           | exception e ->
+             close scope;
+             done_ (Error e))
+    in
+    start scope enqueue left (fun x -> a.* <- Some x; settle ());
+    start scope enqueue right (fun y -> b.* <- Some y; settle ());
+    fun (_ : unit) -> close scope
+  in
+  fun (_ : unit) =>
+    match yield_from (Task.await subscribe) () with
+    | Ok value -> value
+    | Error e -> raise e
+
+let child parent =
+  let scope = create () in
+  let detach = attach parent (fun (_ : unit) -> close scope) in
+  on_close scope detach;
+  scope

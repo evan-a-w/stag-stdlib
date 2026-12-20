@@ -1,0 +1,18 @@
+type route = {path : string; handle : Unary.transport}
+
+let bind schedule (ep : Unary.endpoint['a, 'b]) handler =
+  {path = ep.path; handle = Unary.serve schedule ep handler}
+
+let create (routes : list[route]) : Unary.transport =
+  let insert table (r : route) =
+    match Core.Map.find String.compare table r.path with
+    | Some _ -> raise (Failure (String.append "duplicate endpoint " r.path))
+    | None -> Core.Map.add String.compare table r.path r.handle
+  in
+  let table = Core.List.fold_left insert Core.Map.empty routes in
+  fun path body reply ->
+    match Core.Map.find String.compare table path with
+    | None ->
+      reply (Error Unary.Unknown_endpoint);
+      Async.Task.noop
+    | Some handle -> handle path body reply

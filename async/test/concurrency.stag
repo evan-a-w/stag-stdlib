@@ -1,0 +1,133 @@
+module T = Async.Task
+
+module M = Async.Manual
+
+module S = Async.Scope
+
+module C = Async.Channel
+
+module Clock = Async.Clock
+
+let%expect_test "capacity one, cancelled writer, close drains buffer" =
+  let ch = C.create 1 in
+  let ack success =
+    match success with
+    | true -> print_endline "ok"
+    | false -> print_endline "closed"
+  in
+  let read value =
+    match value with
+    | Some n -> print_endline (Int.to_string n)
+    | None -> print_endline "EOF"
+  in
+  let _ = C.send ch 1 ack in
+  let cancel = C.send ch 2 ack in
+  let _ = C.send ch 3 ack in
+  cancel ();
+  print_endline "full";
+  let _ = C.receive ch read in
+  let _ = C.send ch 4 ack in
+  C.close ch;
+  let _ = C.receive ch read in
+  let _ = C.receive ch read in
+  [%expect {|
+    ok
+    full
+    ok
+    1
+    closed
+    3
+    EOF |}]
+
+let%expect_test "a rendezvous can time out without consuming the next message" =
+  let q = M.create () in
+  let state = Clock.Virtual.create () in
+  let clock = Clock.Virtual.clock state in
+  let ch = C.create 0 in
+  let work = Clock.timeout clock 5 (C.receive ch) in
+  let _ =
+    T.start
+      (M.schedule q)
+      work
+      (fun value ->
+         match value with
+         | None -> print_endline "timeout"
+         | _ -> raise (Failure "expected timeout"))
+  in
+  M.drain q;
+  Clock.Virtual.advance state 4;
+  M.drain q;
+  print_endline "before";
+  Clock.Virtual.advance state 1;
+  M.drain q;
+  let _ = C.send ch 7 (fun _ -> ()) in
+  let _ =
+    C.receive
+      ch
+      (fun value ->
+         match value with
+         | Some n -> print_endline (Int.to_string n)
+         | None -> ())
+  in
+  [%expect {|
+    before
+    timeout
+    7 |}]
+
+let%expect_test "parallel join preserves declaration order" =
+  let q = M.create () in
+  let schedule = M.schedule q in
+  let state = Clock.Virtual.create () in
+  let clock = Clock.Virtual.clock state in
+  let run delay =
+    fun (_ : unit) =>
+      yield_from (Clock.sleep clock delay) ();
+      print_endline (Int.to_string delay);
+      delay
+  in
+  let _ =
+    T.start
+      schedule
+      (S.both schedule (run 8) (run 3))
+      (fun pair ->
+         match pair with x, y -> print_endline (Int.to_string (Int.sub x y)))
+  in
+  M.drain q;
+  Clock.Virtual.advance state 8;
+  M.drain q;
+  [%expect {|
+    3
+    8
+    5 |}]
+
+let%expect_test "a failing child cancels its sibling" =
+  let q = M.create () in
+  let schedule = M.schedule q in
+  let never _ = fun (_ : unit) -> print_endline "cancelled" in
+  let fail = fun (_ : unit) => raise (Failure "child") in
+  let _ =
+    T.start
+      schedule
+      (S.both schedule (T.await never) fail)
+      (fun _ -> print_endline "unexpected")
+  in
+  (match M.drain q with
+   | () -> ()
+   | exception Failure message -> print_endline message);
+  [%expect {|
+    cancelled
+    child |}]
+
+let%expect_test "a failed timer registration cannot leak the operation" =
+  let q = M.create () in
+  let clock = Clock.Virtual.clock (Clock.Virtual.create ()) in
+  let never _ = fun (_ : unit) -> print_endline "released" in
+  let _ =
+    T.start (M.schedule q) (Clock.timeout clock (Int.neg 1) never) (fun _ -> ())
+  in
+  (match M.drain q with
+   | () -> ()
+   | exception Failure _ -> print_endline "failed");
+  [%expect {|
+    released
+    failed |}]

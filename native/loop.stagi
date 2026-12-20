@@ -1,0 +1,8 @@
+type t
+val create : unit -> t
+val schedule : t -> Async.Task.schedule
+val clock : t -> Async.Clock.t
+val readable : t -> int -> Async.Task.operation[unit]
+val writable : t -> int -> Async.Task.operation[unit]
+val step : t -> bool
+val run : t -> unit

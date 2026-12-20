@@ -1,0 +1,112 @@
+external monotonic_ms : unit -> int = "stag_monotonic_ms"
+
+module D = Core.Doubly_linked
+
+module Q = Core.Queue
+
+module T = Async.Task
+
+external reserve : C.int -> C.int = "stag_poll_reserve"
+external register : C.int -> C.int -> bool -> unit = "stag_poll_set"
+external poll : C.int -> C.int -> C.int = "stag_poll_wait"
+external ready : C.int -> bool = "stag_poll_ready"
+
+type interest = Timer of int | Descriptor of int * bool
+type waiter = {interest : interest; wake : T.action}
+type t = {queue : Q.t[T.action]; waiters : D.t[waiter]}
+
+let create (_ : unit) = {queue = Q.create (); waiters = D.create ()}
+let schedule (loop : t) action = Q.enqueue loop.queue action
+
+let wait (loop : t) interest wake =
+  let slot = Ptr.make None in
+  let cancel (_ : unit) =
+    match slot.* with
+    | None -> ()
+    | Some h ->
+      slot.* <- None;
+      let _ = D.remove h in
+      ()
+  in
+  let resume_once (_ : unit) =
+    match slot.* with
+    | None -> ()
+    | Some _ ->
+      cancel ();
+      schedule loop wake
+  in
+  slot.* <-
+    Some (D.push_back loop.waiters {interest = interest; wake = resume_once});
+  cancel
+
+let clock loop : Async.Clock.t =
+  let after_ms delay wake =
+    let at = Async.Clock.deadline (monotonic_ms ()) delay in
+    wait loop (Timer at) wake
+  in
+  {now_ms = monotonic_ms; after_ms = after_ms}
+
+let readable loop fd = wait loop (Descriptor (fd, false))
+let writable loop fd = wait loop (Descriptor (fd, true))
+
+let step (loop : t) =
+  let queued = Q.length loop.queue in
+  let run n =
+    match n with
+    | 0 -> ()
+    | _ ->
+      match Q.dequeue loop.queue with
+      | None -> ()
+      | Some action ->
+        action ();
+        run (Int.sub n 1)
+  in
+  run queued;
+  let count = D.length loop.waiters in
+  match count with
+  | 0 -> Int.gt (Q.length loop.queue) 0
+  | _ ->
+    let entries = D.to_list loop.waiters in
+    let now = monotonic_ms () in
+    let delay =
+      Ptr.make
+        (match Q.is_empty loop.queue with
+         | true -> 2147483647
+         | false -> 0)
+    in
+    (match reserve count with
+     | 0 -> ()
+     | _ -> raise (Failure "poll allocation"));
+    Core.List.iteri
+      (fun i (entry : waiter) ->
+         match entry.interest with
+         | Timer at ->
+           register i (Int.neg 1) false;
+           delay.* <- Core.Int.min delay.* (Core.Int.max 0 (Int.sub at now))
+         | Descriptor (fd, writing) -> register i fd writing)
+      entries;
+    let n = poll count delay.* in
+    (match Int.lt n 0 with
+     | true -> raise (Failure "poll failed")
+     | false -> ());
+    let after = monotonic_ms () in
+    Core.List.iteri
+      (fun i (entry : waiter) ->
+         let active =
+           match entry.interest with
+           | Timer at -> Int.le at after
+           | Descriptor (_, _) ->
+             match n with
+             | 0 -> false
+             | _ -> ready i
+         in
+         match active with
+         | true -> entry.wake ()
+         | false -> ())
+      entries;
+    true
+
+let run loop =
+  match step loop with
+  | true -> run loop
+  | false -> ()

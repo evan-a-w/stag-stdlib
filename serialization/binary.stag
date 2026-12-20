@@ -1,0 +1,100 @@
+module B = Core.Buffer
+
+module S = Core.String
+
+module C = Core.Char
+
+let byte n = C.of_code_exn (Int.band n 255)
+
+let int64 : Codec.t[int] =
+  let encode n =
+    S.init
+      8
+      (fun index -> byte (Unsafe.Int.lsr n (Int.mul 8 (Int.sub 7 index))))
+  in
+  let decode bytes =
+    match S.length bytes with
+    | 8 ->
+      Ok
+        (S.fold_left
+           (fun n c -> Int.bor (Unsafe.Int.lsl n 8) (C.code c))
+           0
+           bytes)
+    | _ -> Error "expected eight bytes"
+  in
+  {encode = encode; decode = decode}
+
+let frame (codec : Codec.t['a]) value =
+  let payload = codec.encode value in
+  let size = S.length payload in
+  match Int.gt size 4294967295 with
+  | true -> raise (Failure "frame exceeds 32-bit length")
+  | false -> S.append (S.sub (int64.encode size) 4 4) payload
+
+type phase = Header of int * int | Payload of int | Failed of string
+
+type reader['a] = {
+  phase : ptr[phase];
+  buffer : B.t;
+  limit : int;
+  codec : Codec.t['a];
+}
+
+let reader limit codec =
+  match Int.lt limit 0 with
+  | true -> raise (Failure "negative frame limit")
+  | false ->
+    {
+      phase = Ptr.make (Header (4, 0));
+      buffer = B.create ();
+      limit = limit;
+      codec = codec;
+    }
+
+let feed (r : reader['a]) bytes emit =
+  let fail reason =
+    r.phase.* <- Failed reason;
+    B.clear r.buffer;
+    Error reason
+  in
+  let loop i =
+    let remaining = Int.sub (S.length bytes) i in
+    match (r.phase.*, remaining) with
+    | Failed reason, _ -> Error reason
+    | Payload 0, _ ->
+      (let frame_bytes = B.contents r.buffer in
+       B.clear r.buffer;
+       r.phase.* <- Header (4, 0);
+       match r.codec.decode frame_bytes with
+       | Error reason -> fail reason
+       | Ok value ->
+         emit value;
+         loop i)
+    | _, 0 -> Ok ()
+    | Header (left, n), _ ->
+      (let size = Int.add (Int.mul n 256) (C.code (S.get bytes i)) in
+       match Int.gt size r.limit with
+       | true -> fail "frame too large"
+       | false ->
+         (r.phase.* <-
+            match left with
+            | 1 -> Payload size
+            | _ -> Header (Int.sub left 1, size));
+         loop (Int.add i 1))
+    | Payload n, _ ->
+      let count =
+        match Int.lt n remaining with
+        | true -> n
+        | false -> remaining
+      in
+      B.add_substring r.buffer bytes i count;
+      r.phase.* <- Payload (Int.sub n count);
+      loop (Int.add i count)
+  in
+  loop 0
+
+let finish (r : reader['a]) =
+  match r.phase.* with
+  | Header (4, 0) -> Ok ()
+  | Failed reason -> Error reason
+  | _ -> Error "truncated frame"

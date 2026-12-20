@@ -1,0 +1,317 @@
+module S = Core.String
+
+module B = Core.Buffer
+
+module C = Core.Char
+
+module Map = Core.Map
+
+(* Decimal lexemes are kept exact, including exponents and signed zero. *)
+type t =
+  | Null
+  | Bool of bool
+  | Number of string
+  | Text of string
+  | Array of list[t]
+  | Object of list[string * t]
+
+type error = {offset : int; message : string}
+exception Invalid of error
+
+let fail at message = raise (Invalid {offset = at; message = message})
+
+let unicode out n =
+  let add byte = B.add_char out (C.of_code_exn byte) in
+  let tail scalar = add (Int.add 128 (Int.rem scalar 64)) in
+  let low = Int.div n 64 in
+  let high = Int.div low 64 in
+  match (Int.lt n 128, Int.lt n 2048, Int.lt n 65536) with
+  | true, _, _ -> add n
+  | _, true, _ ->
+    add (Int.add 192 low);
+    tail n
+  | _, _, true ->
+    add (Int.add 224 high);
+    tail low;
+    tail n
+  | _ ->
+    add (Int.add 240 (Int.div high 64));
+    tail high;
+    tail low;
+    tail n
+
+let between x a b =
+  match Int.ge x a with
+  | true -> Int.le x b
+  | false -> false
+
+let parse_exn raw =
+  let size = S.length raw in
+  let pos = Ptr.make 0 in
+  let error message = fail pos.* message in
+  let peek (_ : unit) =
+    match Int.lt pos.* size with
+    | true -> C.code (S.get raw pos.*)
+    | false -> Int.neg 1
+  in
+  let advance (_ : unit) = pos.* <- Int.add pos.* 1 in
+  let take n =
+    match Int.equal (peek ()) n with
+    | true ->
+      advance ();
+      true
+    | false -> false
+  in
+  let expect n =
+    match take n with
+    | true -> ()
+    | false -> error "unexpected character"
+  in
+  let spaces (_ : unit) =
+    match peek () with
+    | 32 | 10 | 13 | 9 ->
+      advance ();
+      spaces ()
+    | _ -> ()
+  in
+  let literal word value =
+    S.iter (fun c -> expect (C.code c)) word;
+    value
+  in
+  let digits (_ : unit) =
+    let loop (_ : unit) =
+      match between (peek ()) 48 57 with
+      | true ->
+        advance ();
+        loop ()
+      | false -> ()
+    in
+    match between (peek ()) 48 57 with
+    | true -> loop ()
+    | false -> error "expected digit"
+  in
+  let number (_ : unit) =
+    let start = pos.* in
+    let _ = take 45 in
+    (match take 48 with
+     | true -> ()
+     | false -> digits ());
+    (match take 46 with
+     | true -> digits ()
+     | false -> ());
+    (match peek () with
+     | 69 | 101 ->
+       advance ();
+       (match peek () with
+        | 43 | 45 -> advance ()
+        | _ -> ());
+       digits ()
+     | _ -> ());
+    Number (S.sub raw start (Int.sub pos.* start))
+  in
+  let hex4 (_ : unit) =
+    let loop n acc =
+      match n with
+      | 0 -> acc
+      | _ ->
+        let c = peek () in
+        let value =
+          match (between c 48 57, between c 65 70, between c 97 102) with
+          | true, _, _ -> Int.sub c 48
+          | _, true, _ -> Int.sub c 55
+          | _, _, true -> Int.sub c 87
+          | _ -> error "expected hexadecimal digit"
+        in
+        advance ();
+        loop (Int.sub n 1) (Int.add (Int.mul acc 16) value)
+    in
+    loop 4 0
+  in
+  let quoted (_ : unit) =
+    expect 34;
+    let out = B.create () in
+    let escape (_ : unit) =
+      let c = peek () in
+      advance ();
+      match c with
+      | 34 | 92 | 47 -> unicode out c
+      | 98 -> unicode out 8
+      | 102 -> unicode out 12
+      | 110 -> unicode out 10
+      | 114 -> unicode out 13
+      | 116 -> unicode out 9
+      | 117 ->
+        (let first = hex4 () in
+         match (between first 55296 56319, between first 56320 57343) with
+         | true, _ ->
+           (expect 92;
+            expect 117;
+            let second = hex4 () in
+            match between second 56320 57343 with
+            | false -> error "invalid low surrogate"
+            | true ->
+              let high = Int.mul (Int.sub first 55296) 1024 in
+              unicode out (Int.add 65536 (Int.add high (Int.sub second 56320))))
+         | _, true -> error "unpaired surrogate"
+         | _ -> unicode out first)
+      | _ -> error "invalid escape"
+    in
+    let loop (_ : unit) =
+      match peek () with
+      | 34 ->
+        advance ();
+        B.contents out
+      | 92 ->
+        advance ();
+        escape ();
+        loop ()
+      | c ->
+        match Int.lt c 32 with
+        | true -> error "unterminated string or raw control byte"
+        | false ->
+          B.add_char out (C.of_code_exn c);
+          advance ();
+          loop ()
+    in
+    loop ()
+  in
+  let value depth =
+    (match Int.gt depth 128 with
+     | true -> error "nesting limit"
+     | false -> ());
+    spaces ();
+    let child = Int.add depth 1 in
+    match peek () with
+    | 110 -> literal "null" Null
+    | 116 -> literal "true" (Bool true)
+    | 102 -> literal "false" (Bool false)
+    | 34 -> Text (quoted ())
+    | 91 ->
+      (advance ();
+       spaces ();
+       let elements acc =
+         let one = value child in
+         let next = Cons (Box.make (one, acc)) in
+         spaces ();
+         match take 44 with
+         | true -> elements next
+         | false ->
+           expect 93;
+           Array (Core.List.rev next)
+       in
+       match take 93 with
+       | true -> Array []
+       | false -> elements [])
+    | 123 ->
+      (advance ();
+       spaces ();
+       let fields seen acc =
+         spaces ();
+         let key = quoted () in
+         (match Map.find String.compare seen key with
+          | Some _ -> error "duplicate field"
+          | None -> ());
+         spaces ();
+         expect 58;
+         let one = value child in
+         let next = Cons (Box.make ((key, one), acc)) in
+         spaces ();
+         match take 44 with
+         | true -> fields (Map.add String.compare seen key ()) next
+         | false ->
+           expect 125;
+           Object (Core.List.rev next)
+       in
+       match take 125 with
+       | true -> Object []
+       | false -> fields Map.empty [])
+    | _ -> number ()
+  in
+  let result = value 0 in
+  spaces ();
+  match Int.equal pos.* size with
+  | true -> result
+  | false -> error "trailing input"
+
+let parse bytes =
+  match Utf8.validate bytes with
+  | Error i -> Error {offset = i; message = "invalid UTF-8"}
+  | Ok _ ->
+    match parse_exn bytes with
+    | value -> Ok value
+    | exception Invalid e -> Error e
+
+let to_string value =
+  let out = B.create () in
+  let add s = B.add_string out s in
+  let quoted s =
+    (match Utf8.of_bytes s with
+     | Ok _ -> ()
+     | Error text -> raise (Failure text));
+    add "\"";
+    S.iter
+      (fun c ->
+         match C.code c with
+         | 34 -> add "\\\""
+         | 92 -> add "\\\\"
+         | n ->
+           match Int.lt n 32 with
+           | true ->
+             add "\\u00";
+             add (Hex.encode (C.to_string c))
+           | false -> B.add_char out c)
+      s;
+    add "\""
+  in
+  let comma i =
+    match i with
+    | 0 -> ()
+    | _ -> add ","
+  in
+  let emit depth v =
+    (match Int.gt depth 128 with
+     | true -> raise (Failure "nesting limit")
+     | false -> ());
+    let child x = emit (Int.add depth 1) x in
+    match v with
+    | Null -> add "null"
+    | Bool true -> add "true"
+    | Bool false -> add "false"
+    | Number n ->
+      (match parse n with
+       | Ok (Number lexeme) -> add lexeme
+       | _ -> raise (Failure "invalid JSON number"))
+    | Text s -> quoted s
+    | Array elements ->
+      add "[";
+      Core.List.iteri (fun i x -> comma i; child x) elements;
+      add "]"
+    | Object fields ->
+      let seen = Ptr.make Map.empty in
+      add "{";
+      Core.List.iteri
+        (fun i field ->
+           match field with
+           | key, x ->
+             (match Map.find String.compare seen.* key with
+              | Some _ -> raise (Failure "duplicate field")
+              | None -> seen.* <- Map.add String.compare seen.* key ());
+             comma i;
+             quoted key;
+             add ":";
+             child x)
+        fields;
+      add "}"
+  in
+  emit 0 value;
+  B.contents out
+
+let codec : Codec.t[t] =
+  let decode bytes =
+    match parse bytes with
+    | Ok value -> Ok value
+    | Error e ->
+      Error
+        (String.concat "" ["byte "; Int.to_string e.offset; ": "; e.message])
+  in
+  {encode = to_string; decode = decode}

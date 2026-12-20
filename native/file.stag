@@ -1,0 +1,62 @@
+module S = Async.Scope
+
+module B = Core.Buffer
+
+external start : string -> int -> C.int = "stag_file_start"
+
+let transfer loop parent path limit input =
+  fun (_ : unit) =>
+    let length =
+      match input with
+      | None -> Int.neg 1
+      | Some data -> String.length data
+    in
+    match (Int.lt limit 0, S.is_closed parent) with
+    | true, _ -> Error "negative file limit"
+    | _, true -> Error "closed scope"
+    | _ ->
+      let fd = start path length in
+      match Int.lt fd 0 with
+      | true -> Error "file worker unavailable"
+      | false ->
+        let scope = S.child parent in
+        let socket = Tcp.own scope fd in
+        let buf = B.create () in
+        let receive (_ : unit) =
+          match yield_from (Tcp.read loop socket) () with
+          | None ->
+            (let bytes = B.contents buf in
+             let last = Int.sub (String.length bytes) 1 in
+             match Int.lt last 0 with
+             | true -> Error "missing file status"
+             | false ->
+               match Char.code (String.get bytes last) with
+               | 0 -> Ok (String.sub bytes 0 last)
+               | _ -> Error "file operation failed")
+          | Some data ->
+            B.add_string buf data;
+            match Int.gt (Int.sub (B.length buf) 1) limit with
+            | true -> Error "file exceeds limit"
+            | false -> receive ()
+        in
+        let run (_ : unit) =
+          (match input with
+           | None -> ()
+           | Some data -> yield_from (Tcp.write loop socket data) ());
+          receive ()
+        in
+        match run () with
+        | value ->
+          S.close scope;
+          value
+        | exception Failure message ->
+          S.close scope;
+          Error message
+
+let read loop scope path limit = transfer loop scope path limit None
+
+let create_new loop scope path data =
+  fun (_ : unit) =>
+    match yield_from (transfer loop scope path 0 (Some data)) () with
+    | Ok _ -> Ok ()
+    | Error message -> Error message

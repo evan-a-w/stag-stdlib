@@ -12,7 +12,14 @@ distinguish transport failures, unknown paths, bad requests, malformed
 replies and domain rejections.
 
 See [the tests](test/roundtrip.stag) and the sibling Vision project for
-a browser client and a portable backend. This first API implements one
-request and one reply per call. Streaming and multiplexing are not included.
+a browser client and a portable backend. Use `Router.bind` and `Router.create` to
+serve multiple endpoints. Duplicate paths are rejected. Give incompatible
+changes a new path version, for example `/api/v2/items`.
+
+`Stream.create` gives each subscriber an initial snapshot. Calling
+`Stream.publish` encodes the current value once and notifies active listeners.
+The cancellation action detaches the subscriber. The
+[web transport](https://github.com/evan-a-w/stag-web) multiplexes calls
+and subscriptions, and requests a fresh snapshot after reconnect.
 
 Run `make test` and `nix develop ../stag -c make native` at the repository root.

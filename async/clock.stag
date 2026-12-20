@@ -1,0 +1,87 @@
+type t = {now_ms : unit -> int; after_ms : int -> Task.operation[unit]}
+
+let deadline now delta =
+  let next = Int.add now delta in
+  match (Int.lt delta 0, Int.lt next now) with
+  | false, false -> next
+  | _ -> raise (Failure "invalid virtual time increment")
+
+let sleep (clock : t) delay = Task.await (clock.after_ms delay)
+
+let timeout (clock : t) delay op =
+  let run done_ =
+    let active = Ptr.make true in
+    let finish cancel result =
+      match active.* with
+      | false -> ()
+      | true ->
+        active.* <- false;
+        cancel ();
+        done_ result
+    in
+    let cancel_timer = Ptr.make Task.noop in
+    let cancel_work = op (fun value -> finish cancel_timer.* (Some value)) in
+    (match active.* with
+     | true ->
+       (match
+          clock.after_ms delay (fun (_ : unit) -> finish cancel_work None)
+        with
+        | stop -> cancel_timer.* <- stop
+        | exception e ->
+          active.* <- false;
+          cancel_work ();
+          raise e)
+     | false -> ());
+    fun (_ : unit) ->
+      match active.* with
+      | false -> ()
+      | true ->
+        active.* <- false;
+        cancel_timer.* ();
+        cancel_work ()
+  in
+  Task.await run
+
+module Virtual = struct
+  module D = Core.Doubly_linked
+
+  type timer = {at : int; fire : Task.action}
+  type state = {now : ptr[int]; timers : D.t[timer]}
+
+  let create (_ : unit) = {now = Ptr.make 0; timers = D.create ()}
+
+  let clock (state : state) : t =
+    let after_ms delay fire =
+      let timer = {at = deadline state.now.* delay; fire = fire} in
+      let insert cursor =
+        match cursor with
+        | None -> D.push_back state.timers timer
+        | Some h ->
+          match Int.lt timer.at (D.value h).at with
+          | true -> D.insert_before h timer
+          | false -> insert (D.next h)
+      in
+      let h = insert (D.first state.timers) in
+      fun (_ : unit) ->
+        let _ = D.remove h in
+        ()
+    in
+    {now_ms = fun (_ : unit) -> state.now.*; after_ms = after_ms}
+
+  let advance (state : state) delta =
+    let target = deadline state.now.* delta in
+    let tick (_ : unit) =
+      match D.first state.timers with
+      | None -> state.now.* <- target
+      | Some h ->
+        let timer = D.value h in
+        match Int.gt timer.at target with
+        | true -> state.now.* <- target
+        | false ->
+          let _ = D.remove h in
+          state.now.* <- timer.at;
+          timer.fire ();
+          tick ()
+    in
+    tick ()
+end

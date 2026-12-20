@@ -13,3 +13,14 @@ let sexp {C : S.Sexp} (_ : unit) : t[C.t] =
       | Error e -> Error (S.Of_sexp_error.to_string e)
   in
   {encode = encode; decode = decode}
+
+let convert (wire : t['a]) encode decode : t['b] =
+  let write value = wire.encode (encode value) in
+  let read bytes =
+    match wire.decode bytes with
+    | Ok value -> decode value
+    | Error message -> Error message
+  in
+  {encode = write; decode = read}
+
+let bytes : t[string] = {encode = fun s -> s; decode = fun s -> Ok s}

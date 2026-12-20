@@ -1,0 +1,109 @@
+module A = Async.Task
+
+module Scope = Async.Scope
+
+external listen_fd : string -> C.int -> C.int = "stag_tcp_listen"
+external get_port : C.int -> C.int = "stag_tcp_port"
+external start_connect : string -> C.int -> C.int = "stag_tcp_connect"
+external connected : C.int -> bool = "stag_tcp_connected"
+external accept_fd : C.int -> C.int = "stag_tcp_accept"
+external receive : C.int -> C.int = "stag_tcp_read"
+external send : C.int -> C.int -> C.int = "stag_tcp_write"
+external capacity : unit -> C.int = "stag_io_size"
+external get : C.int -> C.int = "stag_io_get"
+external put : C.int -> C.int -> unit = "stag_io_put"
+external close_fd : C.int -> C.int = "close"
+
+type t = {descriptor : ptr[int]}
+
+let close (socket : t) =
+  let fd = socket.descriptor.* in
+  match Int.lt fd 0 with
+  | true -> ()
+  | false ->
+    socket.descriptor.* <- Int.neg 1;
+    let _ = close_fd fd in
+    ()
+
+let own scope fd =
+  match Int.lt fd 0 with
+  | true -> raise (Failure "TCP socket error")
+  | false ->
+    let socket = {descriptor = Ptr.make fd} in
+    Scope.on_close scope (fun (_ : unit) -> close socket);
+    socket
+
+let descriptor (socket : t) =
+  let fd = socket.descriptor.* in
+  match Int.lt fd 0 with
+  | true -> raise (Failure "socket is closed")
+  | false -> fd
+
+let listen scope address port = own scope (listen_fd address port)
+let port socket = get_port (descriptor socket)
+
+let connect loop scope address remote_port =
+  fun (_ : unit) =>
+    let socket = own scope (start_connect address remote_port) in
+    yield_from (A.await (Loop.writable loop (descriptor socket))) ();
+    match connected (descriptor socket) with
+    | true -> socket
+    | false ->
+      close socket;
+      raise (Failure "connect failed")
+
+let accept loop scope listener =
+  fun (_ : unit) =>
+    let attempt (_ : unit) =
+      let fd = descriptor listener in
+      let peer = accept_fd fd in
+      match Int.equal peer (Int.neg 2) with
+      | false -> own scope peer
+      | true ->
+        yield_from (A.await (Loop.readable loop fd)) ();
+        attempt ()
+    in
+    attempt ()
+
+let read loop socket =
+  fun (_ : unit) =>
+    let attempt (_ : unit) =
+      let fd = descriptor socket in
+      let count = receive fd in
+      match (Int.equal count (Int.neg 2), Int.lt count 0, count) with
+      | true, _, _ ->
+        yield_from (A.await (Loop.readable loop fd)) ();
+        attempt ()
+      | _, true, _ -> raise (Failure "read failed")
+      | _, _, 0 -> None
+      | _ ->
+        Some (Core.String.init count (fun i -> Core.Char.of_code_exn (get i)))
+    in
+    attempt ()
+
+let write loop socket bytes =
+  fun (_ : unit) =>
+    let limit = capacity () in
+    let send_from start =
+      let count = Core.Int.min limit (Int.sub (String.length bytes) start) in
+      match count with
+      | 0 -> ()
+      | _ ->
+        let fd = descriptor socket in
+        let fill i =
+          match Int.lt i count with
+          | false -> ()
+          | true ->
+            put i (Char.code (String.get bytes (Int.add start i)));
+            fill (Int.add i 1)
+        in
+        fill 0;
+        let n = send fd count in
+        match (Int.equal n (Int.neg 2), Int.gt n 0) with
+        | true, _ ->
+          yield_from (A.await (Loop.writable loop fd)) ();
+          send_from start
+        | _, true -> send_from (Int.add start n)
+        | _ -> raise (Failure "write failed")
+    in
+    send_from 0

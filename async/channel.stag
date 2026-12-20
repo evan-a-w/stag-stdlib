@@ -1,0 +1,88 @@
+module D = Core.Doubly_linked
+
+module Q = Core.Queue
+
+type t['a] = {
+  capacity : int;
+  closed : ptr[bool];
+  items : Q.t['a];
+  writers : D.t['a * (bool -> unit)];
+  readers : D.t[option['a] -> unit];
+}
+
+let create capacity =
+  match Int.lt capacity 0 with
+  | true -> raise (Failure "negative channel capacity")
+  | false ->
+    {
+      capacity = capacity;
+      closed = Ptr.make false;
+      items = Q.create ();
+      writers = D.create ();
+      readers = D.create ();
+    }
+
+let wait queue entry =
+  let h = D.push_back queue entry in
+  fun (_ : unit) ->
+    let _ = D.remove h in
+    ()
+
+let send (ch : t['a]) value reply =
+  match ch.closed.* with
+  | true ->
+    reply false;
+    Task.noop
+  | false ->
+    match D.pop_front ch.readers with
+    | Some read ->
+      read (Some value);
+      reply true;
+      Task.noop
+    | None ->
+      match Int.lt (Q.length ch.items) ch.capacity with
+      | true ->
+        Q.enqueue ch.items value;
+        reply true;
+        Task.noop
+      | false -> wait ch.writers (value, reply)
+
+let receive (ch : t['a]) reply =
+  match (Q.dequeue ch.items, D.pop_front ch.writers) with
+  | Some value, Some (next, written) ->
+    Q.enqueue ch.items next;
+    written true;
+    reply (Some value);
+    Task.noop
+  | Some value, None ->
+    reply (Some value);
+    Task.noop
+  | None, Some (value, written) ->
+    written true;
+    reply (Some value);
+    Task.noop
+  | None, None ->
+    match ch.closed.* with
+    | true ->
+      reply None;
+      Task.noop
+    | false -> wait ch.readers reply
+
+let close (ch : t['a]) =
+  ch.closed.* <- true;
+  let writers (_ : unit) =
+    match D.pop_front ch.writers with
+    | None -> ()
+    | Some (_, written) ->
+      written false;
+      writers ()
+  in
+  let readers (_ : unit) =
+    match D.pop_front ch.readers with
+    | None -> ()
+    | Some read ->
+      read None;
+      readers ()
+  in
+  writers ();
+  readers ()

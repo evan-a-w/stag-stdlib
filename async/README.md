@@ -18,7 +18,17 @@ A small, single-threaded Stag coroutine scheduler. No JS or C dependencies.
   Cancellation does not unwind a suspended coroutine. Represent expected
   failures with results. Unhandled exceptions propagate to the driver.
 
-See [driver tests](test/driver.stag). Run `stag-build test`,
-`stag-build test -js` and `stag-build test -compiled async_test` from the repository root.
-The native test requires Clang. This is a scheduling core. Native socket
-polling, timers and file drivers remain separate work.
+- `Scope.child` ties a child to its parent and detaches it when closed.
+  `Scope.both` runs two jobs concurrently and joins in declaration order.
+  An exception cancels the sibling before propagating to the caller.
+- `Channel.create n` buffers up to n values and queues additional writers.
+  Zero capacity is a rendezvous. Closing rejects blocked writers and lets
+  readers drain the buffer before returning EOF.
+- `Clock.timeout` races one operation against a timer. The winner cancels
+  the loser. Use `Clock.Virtual.advance` and `Manual.drain` to test both
+  outcomes without wall-clock sleeps. `Time` distinguishes durations,
+  monotonic instants and Unix timestamps in milliseconds.
+
+See the [scheduler](test/driver.stag) and [concurrency](test/concurrency.stag)
+tests. Run `make test` and `nix develop ../stag -c make native` from the
+repository root. [Native](../native) provides the POSIX driver.

@@ -1,0 +1,35 @@
+module B = Serialization.Binary
+
+module C = Serialization.Codec
+
+let%expect_test "unaligned binary frames, truncation and hard bounds" =
+  let reader = B.reader 8 C.bytes in
+  let bytes =
+    String.concat
+      ""
+      [B.frame C.bytes ""; B.frame C.bytes "abc"; B.frame C.bytes "d"]
+  in
+  let check status =
+    match status with
+    | Ok () -> ()
+    | Error e -> print_endline e
+  in
+  let show text =
+    print_endline (String.append "item " (Int.to_string (String.length text)))
+  in
+  check (B.feed reader (String.sub bytes 0 2) show);
+  check (B.finish reader);
+  check
+    (B.feed reader (String.sub bytes 2 (Int.sub (String.length bytes) 2)) show);
+  check (B.finish reader);
+  check (B.feed reader (B.frame C.bytes "123456789") show);
+  (match B.int64.decode (B.int64.encode (Int.neg 999999999)) with
+   | Ok n -> print_endline (Int.to_string n)
+   | Error _ -> raise (Failure "int64"));
+  [%expect {|
+    truncated frame
+    item 0
+    item 3
+    item 1
+    frame too large
+    -999999999 |}]

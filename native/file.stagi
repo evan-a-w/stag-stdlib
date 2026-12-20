@@ -1,0 +1,2 @@
+val read : Loop.t -> Async.Scope.t -> string -> int -> (unit =[Async.Task.wait]=> result[string, string])[_]
+val create_new : Loop.t -> Async.Scope.t -> string -> string -> (unit =[Async.Task.wait]=> result[unit, string])[_]

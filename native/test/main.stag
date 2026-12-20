@@ -1,0 +1,71 @@
+module N = Native.Loop
+
+module T = Native.Tcp
+
+module A = Async.Task
+
+module S = Async.Scope
+
+let main =
+  let loop = N.create () in
+  let scope = S.create () in
+  let schedule = N.schedule loop in
+  let address = "127.0.0.1" in
+  let server = T.listen scope address 0 in
+  let payload =
+    Core.String.init 35000 (fun i -> Core.Char.of_code_exn (Int.rem i 256))
+  in
+  let reader =
+    fun (_ : unit) =>
+      let socket = yield_from (T.accept loop scope server) () in
+      let buf = Core.Buffer.create () in
+      let go (_ : unit) =
+        match yield_from (T.read loop socket) () with
+        | Some chunk ->
+          Core.Buffer.add_string buf chunk;
+          go ()
+        | None -> Core.Buffer.contents buf
+      in
+      go ()
+  in
+  let writer =
+    fun (_ : unit) =>
+      let socket =
+        yield_from (T.connect loop scope address (T.port server)) ()
+      in
+      yield_from (Async.Clock.sleep (N.clock loop) 2) ();
+      yield_from (T.write loop socket payload) ();
+      T.close socket
+  in
+  let passed = Ptr.make false in
+  S.start
+    scope
+    schedule
+    (S.both schedule reader writer)
+    (fun result ->
+       match result with data, () -> passed.* <- String.equal data payload);
+  let file_passed = Ptr.make false in
+  let files =
+    fun (_ : unit) =>
+      let path = "sample.bin" in
+      let first =
+        yield_from (Native.File.create_new loop scope path payload) ()
+      in
+      let again =
+        yield_from (Native.File.create_new loop scope path "replacement") ()
+      in
+      let small = yield_from (Native.File.read loop scope path 10) () in
+      let read = yield_from (Native.File.read loop scope path 35000) () in
+      match (first, again, small, read) with
+      | Ok (), Error _, Error _, Ok data -> String.equal data payload
+      | _ -> false
+  in
+  S.start scope schedule files (fun ok -> file_passed.* <- ok);
+  N.run loop;
+  (match file_passed.* with
+   | true -> print_endline "File I/O passed"
+   | false -> raise (Failure "file check failed"));
+  S.close scope;
+  match passed.* with
+  | true -> print_endline "TCP loopback and timer passed"
+  | false -> raise (Failure "loopback failed")

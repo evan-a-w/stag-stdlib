@@ -1,0 +1,1 @@
+(executable (name native_check) (libraries native))

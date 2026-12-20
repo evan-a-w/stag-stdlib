@@ -1,0 +1,5 @@
+type t['a]
+val create : int -> t['a]
+val send : t['a] -> 'a -> Task.operation[bool]
+val receive : t['a] -> Task.operation[option['a]]
+val close : t['a] -> unit

@@ -1,0 +1,31 @@
+module U = Rpc.Unary
+
+module S = Rpc.Stream
+
+module C = Serialization.Codec
+
+let%expect_test "snapshot, unsubscribe during notification, resubscribe" =
+  let topic : S.topic[int] = {path = "/v1/count"; codec = C.sexp ()} in
+  let value = Ptr.make 1 in
+  let feed = S.create topic (fun (_ : unit) -> value.*) in
+  let remove = Ptr.make Async.Task.noop in
+  let listen = S.subscribe (S.serve feed) topic in
+  let first = listen (fun _ -> remove.* ()) in
+  let show result =
+    match result with
+    | Ok n -> print_endline (Int.to_string n)
+    | Error _ -> raise (Failure "bad stream")
+  in
+  remove.* <- listen show;
+  value.* <- 2;
+  S.publish feed;
+  first ();
+  let stop = listen show in
+  value.* <- 3;
+  S.publish feed;
+  stop ();
+  S.publish feed;
+  [%expect {|
+    1
+    2
+    3 |}]

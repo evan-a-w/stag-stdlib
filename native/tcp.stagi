@@ -1,0 +1,9 @@
+type t
+val own : Async.Scope.t -> int -> t
+val listen : Async.Scope.t -> string -> int -> t
+val port : t -> int
+val accept : Loop.t -> Async.Scope.t -> t -> (unit =[Async.Task.wait]=> t)[_]
+val connect : Loop.t -> Async.Scope.t -> string -> int -> (unit =[Async.Task.wait]=> t)[_]
+val read : Loop.t -> t -> (unit =[Async.Task.wait]=> option[string])[_]
+val write : Loop.t -> t -> string -> (unit =[Async.Task.wait]=> unit)[_]
+val close : t -> unit

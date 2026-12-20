@@ -1,0 +1,34 @@
+module Duration = struct
+  type t = Milliseconds of int
+
+  let of_ms value =
+    match Int.lt value 0 with
+    | true -> None
+    | false -> Some (Milliseconds value)
+
+  let of_seconds value =
+    match (Int.lt value 0, Int.gt value (Int.div Core.Int.max_value 1000)) with
+    | false, false -> Some (Milliseconds (Int.mul value 1000))
+    | _ -> None
+
+  let to_ms value = match value with Milliseconds n -> n
+end
+
+module Instant = struct
+  type t = Tick of int
+
+  let now (clock : Clock.t) = Tick (clock.now_ms ())
+
+  let elapsed from_tick to_tick =
+    match (from_tick, to_tick) with
+    | Tick a, Tick b -> Duration.of_ms (Int.sub b a)
+end
+
+module Timestamp = struct
+  type t = Unix_ms of int
+
+  let of_unix_ms n = Unix_ms n
+  let to_unix_ms t = match t with Unix_ms n -> n
+end
+
+let sleep clock duration = Clock.sleep clock (Duration.to_ms duration)

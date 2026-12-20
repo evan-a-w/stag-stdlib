@@ -1,0 +1,23 @@
+module J = Serialization.Json
+
+let%expect_test "JSON escapes, surrogate pairs, exact number and structural errors" =
+  let check text =
+    match J.parse text with
+    | Ok value -> print_endline (J.to_string value)
+    | Error e -> print_endline e.message
+  in
+  check " { \"a\": [true,false, null, -0.12e+08, \"\\uD83C\\uDF0F\\n\"] } ";
+  check "[1,]";
+  check "\"\\uDE00\"";
+  check "01";
+  check "2e+";
+  check "{\"x\":true,\"\\u0078\":0}";
+  check "{\"x\": }";
+  [%expect {|
+    {"a":[true,false,null,-0.12e+08,"🌏\u000a"]}
+    expected digit
+    unpaired surrogate
+    trailing input
+    expected digit
+    duplicate field
+    expected digit |}]

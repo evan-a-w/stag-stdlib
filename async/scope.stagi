@@ -4,3 +4,7 @@ val is_closed : t -> bool
 val on_close : t -> Task.action -> unit
 val close : t -> unit
 val start : t -> Task.schedule -> (unit =[Task.wait]=> 'a)['k] -> ('a -> unit) -> unit
+
+val both : Task.schedule -> (unit =[Task.wait]=> 'a)['k] -> (unit =[Task.wait]=> 'b)['j] -> (unit =[Task.wait]=> ('a * 'b))[_]
+
+val child : t -> t

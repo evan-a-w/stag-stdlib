@@ -1,0 +1,16 @@
+type row = {name : string; active : bool; counts : list[int]}
+
+let codec : Serialization.Codec.t[row] =
+  .~(Serialization.Json_record.derive (type row))
+
+let%expect_test "typed record with independent field order" =
+  let show input =
+    match codec.decode input with
+    | Ok r -> print_endline (codec.encode r)
+    | Error message -> print_endline message
+  in
+  show "{\"counts\":[2,3],\"active\":true,\"name\":\"Moon\"}";
+  show "{\"counts\":[2,false],\"active\":true,\"name\":\"Moon\"}";
+  [%expect {|
+    {"name":"Moon","active":true,"counts":[2,3]}
+    counts [1] expected integer |}]

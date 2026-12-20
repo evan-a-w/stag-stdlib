@@ -1,0 +1,55 @@
+module D = Core.Doubly_linked
+
+module T = Async.Task
+
+type topic['a] = {path : string; codec : Serialization.Codec.t['a]}
+type transport = string -> (result[string, Unary.error] -> unit) -> T.action
+
+let subscribe (listen : transport) (topic : topic['a]) receive =
+  listen
+    topic.path
+    (fun frame ->
+       match frame with
+       | Error e -> receive (Error e)
+       | Ok bytes ->
+         match topic.codec.decode bytes with
+         | Error text -> receive (Error (Unary.Bad_response text))
+         | Ok value -> receive (Ok value))
+
+type feed['a] = {
+  topic : topic['a];
+  current : unit -> 'a;
+  listeners : D.t[result[string, Unary.error] -> unit];
+}
+
+let create topic current =
+  {topic = topic; current = current; listeners = D.create ()}
+
+let serve (feed : feed['a]) : transport =
+  fun path receive ->
+    match String.equal path feed.topic.path with
+    | false ->
+      receive (Error Unary.Unknown_endpoint);
+      T.noop
+    | true ->
+      let active = Ptr.make true in
+      let emit frame =
+        match active.* with
+        | true -> receive frame
+        | false -> ()
+      in
+      let remove = D.push_back feed.listeners emit in
+      let cancel (_ : unit) =
+        active.* <- false;
+        let _ = D.remove remove in
+        ()
+      in
+      match receive (Ok (feed.topic.codec.encode (feed.current ()))) with
+      | () -> cancel
+      | exception e ->
+        cancel ();
+        raise e
+
+let publish (feed : feed['a]) =
+  let frame = Ok (feed.topic.codec.encode (feed.current ())) in
+  Core.List.iter (fun receive -> receive frame) (D.to_list feed.listeners)
