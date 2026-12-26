@@ -1,0 +1,402 @@
+module T = Transport
+module L = Core.List
+
+exception Corrupt of string
+
+let corrupt msg = raise (Corrupt msg)
+
+module Writer = struct
+  type t = T.buf
+
+  let u8 (w : t @ local) b = T.buf_write_u8 w b
+  let u16le (w : t @ local) v = T.buf_write_u16le w v
+  let u32le (w : t @ local) v = T.buf_write_u32le w v
+  let i64le (w : t @ local) v = T.buf_write_i64le w v
+  let uvarint (w : t @ local) n = T.buf_write_uvarint w n
+  let svarint (w : t @ local) n = T.buf_write_svarint w n
+  let bool (w : t @ local) b = T.buf_write_u8 w (match b with false -> 0 | true -> 1)
+  let char (w : t @ local) c = T.buf_write_u8 w (Char.code c)
+  let raw (w : t @ local) s = T.buf_write_bytes w s
+
+  let string (w : t @ local) s =
+    T.buf_write_uvarint w (String.length s);
+    T.buf_write_bytes w s
+end
+
+module Reader = struct
+  type t = {buf : T.buf; pos : ptr[int]; limit : int}
+
+  let remaining (r : t @ local) = Int.sub r.limit r.pos.*
+
+  let check_eof (r : t @ local) =
+    match Int.equal r.pos.* r.limit with
+    | true -> ()
+    | false -> corrupt "trailing bytes after payload"
+
+  let with_buf (b : T.buf) (f : (t @ local -> 'a) @ local) : result['a, string] =
+    match
+      region_
+        let pos = stack_ Ptr.make 0 in
+        let r = {buf = b; pos = pos; limit = T.buf_len b} in
+        let v = f r in
+        check_eof r;
+        v
+    with
+    | v -> Ok v
+    | exception Corrupt msg -> Error msg
+
+  let u8 (r : t @ local) =
+    let i = r.pos.* in
+    match Int.lt i r.limit with
+    | false -> corrupt "unexpected end of input"
+    | true ->
+      r.pos.* <- Int.add i 1;
+      T.buf_read_u8 r.buf i
+
+  let u16le (r : t @ local) =
+    let i = r.pos.* in
+    match Int.le (Int.add i 2) r.limit with
+    | false -> corrupt "unexpected end of input"
+    | true ->
+      r.pos.* <- Int.add i 2;
+      T.buf_read_u16le r.buf i
+
+  let u32le (r : t @ local) =
+    let i = r.pos.* in
+    match Int.le (Int.add i 4) r.limit with
+    | false -> corrupt "unexpected end of input"
+    | true ->
+      r.pos.* <- Int.add i 4;
+      T.buf_read_u32le r.buf i
+
+  let i64le (r : t @ local) =
+    let i = r.pos.* in
+    match Int.le (Int.add i 8) r.limit with
+    | false -> corrupt "unexpected end of input"
+    | true ->
+      r.pos.* <- Int.add i 8;
+      T.buf_read_i64le r.buf i
+
+  let uvarint (r : t @ local) =
+    let loop acc shift =
+      let b = u8 r in
+      match Int.equal shift 63 with
+      | true ->
+        (match Int.gt b 1 with
+         | true -> corrupt "uvarint overflow"
+         | false -> Int.bor acc (Unsafe.Int.lsl b 63))
+      | false ->
+        let next = Int.bor acc (Unsafe.Int.lsl (Int.band b 127) shift) in
+        match Int.lt b 128 with
+        | true -> next
+        | false -> loop next (Int.add shift 7)
+    in
+    loop 0 0 [@nontail]
+
+  let nat (r : t @ local) =
+    let v = uvarint r in
+    match Int.lt v 0 with
+    | true -> corrupt "negative length or index"
+    | false -> v
+
+  let svarint (r : t @ local) =
+    let u = uvarint r in
+    Int.bxor (Unsafe.Int.lsr u 1) (Int.neg (Int.band u 1))
+
+  let bool (r : t @ local) =
+    match u8 r with
+    | 0 -> false
+    | 1 -> true
+    | _ -> corrupt "invalid boolean"
+
+  let char (r : t @ local) = Core.Char.of_code_exn (u8 r)
+
+  let raw (r : t @ local) len =
+    match Int.lt len 0, Int.gt len (remaining r) with
+    | false, false ->
+      let start = r.pos.* in
+      r.pos.* <- Int.add start len;
+      T.buf_read_bytes r.buf start len
+    | _ -> corrupt "truncated raw bytes"
+
+  let string (r : t @ local) =
+    let len = nat r in
+    raw r len
+end
+
+module type S = sig
+  type t
+  val write : Writer.t @ local -> t -> unit
+  val read : Reader.t @ local -> t
+end
+
+let write {W : S} (w : Writer.t @ local) (x : W.t) = W.write w x
+let read {W : S} (r : Reader.t @ local) : W.t = W.read r
+
+let write_buf {W : S} (b : T.buf) (x : W.t) =
+  T.buf_clear b;
+  W.write b x
+
+let read_buf {W : S} (b : T.buf) : result[W.t, string] =
+  Reader.with_buf b (fun r -> W.read r)
+
+(* Reentrant scratch buffer pool: depth 0 reuses a single cached buffer with
+   zero allocation, while nested/recursive Wire.encode/decode calls lease a
+   distinct buffer cleanly and restore it on both return and exception. *)
+let scratch_pool : array[T.buf] = [||]
+
+let acquire_scratch (_ : unit) =
+  match Array.pop scratch_pool with
+  | Some b -> T.buf_clear b; b
+  | None -> T.buf_create 256
+
+let release_scratch (b : T.buf) =
+  T.buf_clear b;
+  match Int.lt (Array.length scratch_pool) 16 with
+  | true -> Array.push scratch_pool b
+  | false -> T.buf_free b
+
+let encode {W : S} (x : W.t) =
+  let b = acquire_scratch () in
+  match
+    W.write b x;
+    T.buf_to_string b
+  with
+  | s -> release_scratch b; s
+  | exception e -> release_scratch b; raise e
+
+let decode {W : S} bytes : result[W.t, string] =
+  let b = acquire_scratch () in
+  match
+    T.buf_set_string b bytes;
+    Reader.with_buf b (fun r -> W.read r)
+  with
+  | res -> release_scratch b; res
+  | exception e -> release_scratch b; raise e
+
+let write_codec (codec : Serialization.Codec.t['a]) (w : Writer.t @ local) (x : 'a) =
+  Writer.string w (codec.encode x)
+
+let read_codec (codec : Serialization.Codec.t['a]) (r : Reader.t @ local) : 'a =
+  match codec.decode (Reader.string r) with
+  | Ok v -> v
+  | Error msg -> corrupt msg
+
+module Of_sexp (C : Core.Sexp.Sexp) : S with type t = C.t = struct
+  type t = C.t
+  let codec = Serialization.Codec.sexp {C} ()
+  let write (w : Writer.t @ local) (x : t) = write_codec codec w x
+  let read (r : Reader.t @ local) : t = read_codec codec r
+end
+
+let of_sexp {C : Core.Sexp.Sexp} (_ : unit) : (module S with type t = C.t) =
+  (module Of_sexp (C) : S with type t = C.t)
+
+let derive ty = Wire_derive.derive ty
+let derive_as name ty = Wire_derive.derive_as name ty
+let derive_decl decl = Wire_derive.derive_decl decl
+
+module Deriving = struct
+  let bad_tag type_name tag =
+    corrupt
+      (String.concat "" ["invalid "; type_name; " variant tag: "; Int.to_string tag])
+end
+
+implicit module Unit_wire : S with type t = unit = struct
+  type t = unit
+  let write (_w : Writer.t @ local) (_ : unit) = ()
+  let read (_r : Reader.t @ local) = ()
+end
+
+implicit module Bool_wire : S with type t = bool = struct
+  type t = bool
+  let write (w : Writer.t @ local) b = Writer.bool w b
+  let read (r : Reader.t @ local) = Reader.bool r
+end
+
+implicit module Char_wire : S with type t = char = struct
+  type t = char
+  let write (w : Writer.t @ local) c = Writer.char w c
+  let read (r : Reader.t @ local) = Reader.char r
+end
+
+implicit module Int_wire : S with type t = int = struct
+  type t = int
+  let write (w : Writer.t @ local) n = Writer.svarint w n
+  let read (r : Reader.t @ local) = Reader.svarint r
+end
+
+implicit module String_wire : S with type t = string = struct
+  type t = string
+  let write (w : Writer.t @ local) s = Writer.string w s
+  let read (r : Reader.t @ local) = Reader.string r
+end
+
+implicit module I8_wire : S with type t = i8 = struct
+  type t = i8
+  let write (w : Writer.t @ local) x = Writer.u8 w (I8.to_int x)
+  let read (r : Reader.t @ local) = I8.of_int (Reader.u8 r)
+end
+
+implicit module U8_wire : S with type t = u8 = struct
+  type t = u8
+  let write (w : Writer.t @ local) x = Writer.u8 w (U8.to_int x)
+  let read (r : Reader.t @ local) = U8.of_int (Reader.u8 r)
+end
+
+implicit module I16_wire : S with type t = i16 = struct
+  type t = i16
+  let write (w : Writer.t @ local) x = Writer.u16le w (I16.to_int x)
+  let read (r : Reader.t @ local) = I16.of_int (Reader.u16le r)
+end
+
+implicit module U16_wire : S with type t = u16 = struct
+  type t = u16
+  let write (w : Writer.t @ local) x = Writer.u16le w (U16.to_int x)
+  let read (r : Reader.t @ local) = U16.of_int (Reader.u16le r)
+end
+
+implicit module I32_wire : S with type t = i32 = struct
+  type t = i32
+  let write (w : Writer.t @ local) x = Writer.u32le w (I32.to_int x)
+  let read (r : Reader.t @ local) = I32.of_int (Reader.u32le r)
+end
+
+implicit module U32_wire : S with type t = u32 = struct
+  type t = u32
+  let write (w : Writer.t @ local) x = Writer.u32le w (U32.to_int x)
+  let read (r : Reader.t @ local) = U32.of_int (Reader.u32le r)
+end
+
+implicit module I64_wire : S with type t = i64 = struct
+  type t = i64
+  let write (w : Writer.t @ local) x = Writer.i64le w (I64.to_int x)
+  let read (r : Reader.t @ local) = I64.of_int (Reader.i64le r)
+end
+
+implicit module U64_wire : S with type t = u64 = struct
+  type t = u64
+  let write (w : Writer.t @ local) x = Writer.i64le w (U64.to_int x)
+  let read (r : Reader.t @ local) = U64.of_int (Reader.i64le r)
+end
+
+implicit module F32_wire : S with type t = f32 = struct
+  type t = f32
+  let write (w : Writer.t @ local) x = Writer.u32le w (U32.to_int (F32.to_bits x))
+  let read (r : Reader.t @ local) = F32.of_bits (U32.of_int (Reader.u32le r))
+end
+
+implicit module F64_wire : S with type t = f64 = struct
+  type t = f64
+  let write (w : Writer.t @ local) x = Writer.i64le w (U64.to_int (F64.to_bits x))
+  let read (r : Reader.t @ local) = F64.of_bits (U64.of_int (Reader.i64le r))
+end
+
+implicit module Option_wire {A : S} : S with type t = option[A.t] = struct
+  type t = option[A.t]
+  let write (w : Writer.t @ local) x =
+    match x with
+    | None -> Writer.u8 w 0
+    | Some a -> Writer.u8 w 1; A.write w a
+  let read (r : Reader.t @ local) =
+    match Reader.u8 r with
+    | 0 -> None
+    | 1 -> Some (A.read r)
+    | _ -> corrupt "invalid option tag"
+end
+
+let max_zero_byte_elems = 16777216
+
+let read_counted (r : Reader.t @ local) (read_elem @ local) =
+  let count = Reader.nat r in
+  match count with
+  | 0 -> []
+  | _ ->
+    let before = Reader.remaining r in
+    let first = read_elem r in
+    let consumed = Int.sub before (Reader.remaining r) in
+    let rest_count = Int.sub count 1 in
+    (match Int.gt consumed 0 with
+     | true ->
+       (match Int.gt rest_count (Reader.remaining r) with
+        | true -> corrupt "collection length exceeds remaining input"
+        | false -> ())
+     | false ->
+       (match Int.gt count max_zero_byte_elems with
+        | true -> corrupt "zero-byte collection exceeds limit"
+        | false -> ()));
+    let loop n acc =
+      match Int.equal n 0 with
+      | true -> L.rev acc
+      | false ->
+        let item = read_elem r in
+        loop (Int.sub n 1) (Cons (Box.make (item, acc)))
+    in
+    loop rest_count [first] [@nontail]
+
+implicit module List_wire {A : S} : S with type t = list[A.t] = struct
+  type t = list[A.t]
+  let write (w : Writer.t @ local) xs =
+    Writer.uvarint w (L.length xs);
+    let loop rest =
+      match rest with
+      | [] -> ()
+      | Cons *(x, tail) -> A.write w x; loop tail
+    in
+    loop xs [@nontail]
+  let read (r : Reader.t @ local) = read_counted r A.read
+end
+
+implicit module Array_wire {A : S} : S with type t = array[A.t] = struct
+  type t = array[A.t]
+  let write (w : Writer.t @ local) arr =
+    let n = Array.length arr in
+    Writer.uvarint w n;
+    let loop i =
+      match Int.lt i n with
+      | false -> ()
+      | true -> A.write w arr.[i]; loop (Int.add i 1)
+    in
+    loop 0 [@nontail]
+  let read (r : Reader.t @ local) = Array.of_list (read_counted r A.read)
+end
+
+implicit module Result_wire {A : S} {E : S} : S with type t = result[A.t, E.t] = struct
+  type t = result[A.t, E.t]
+  let write (w : Writer.t @ local) x =
+    match x with
+    | Ok a -> Writer.u8 w 0; A.write w a
+    | Error e -> Writer.u8 w 1; E.write w e
+  let read (r : Reader.t @ local) =
+    match Reader.u8 r with
+    | 0 -> Ok (A.read r)
+    | 1 -> Error (E.read r)
+    | _ -> corrupt "invalid result tag"
+end
+
+implicit module Box_wire {A : S} : S with type t = box[A.t] = struct
+  type nonrec t = box[A.t]
+  let write (w : Writer.t @ local) (b : t) = A.write w b.*
+  let read (r : Reader.t @ local) = Box.make (A.read r)
+end
+
+implicit module Pair_wire {A : S} {B : S} : S with type t = A.t * B.t = struct
+  type nonrec t = A.t * B.t
+  let write (w : Writer.t @ local) (pair : t) =
+    match pair with a, b -> A.write w a; B.write w b
+  let read (r : Reader.t @ local) =
+    let a = A.read r in
+    let b = B.read r in
+    (a, b)
+end
+
+implicit module Triple_wire {A : S} {B : S} {C : S} : S with type t = A.t * B.t * C.t = struct
+  type nonrec t = A.t * B.t * C.t
+  let write (w : Writer.t @ local) (triple : t) =
+    match triple with a, b, c -> A.write w a; B.write w b; C.write w c
+  let read (r : Reader.t @ local) =
+    let a = A.read r in
+    let b = B.read r in
+    let c = C.read r in
+    (a, b, c)
+end

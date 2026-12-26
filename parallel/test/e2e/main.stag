@@ -1,0 +1,423 @@
+module W = Parallel.Wire
+module P = Parallel.Pool
+module L = Core.List
+module S = Core.String
+
+type job_req = {id : int; payload : string}
+include .~(W.derive (type job_req))
+
+type job_rep =
+  | Computed of int * int
+  | Checksum of int * int
+include .~(W.derive (type job_rep))
+
+type tree = Leaf of int | Node of box[tree * tree]
+include .~(W.derive (type tree))
+
+type boxed_val['a] = {tag : string; inner : 'a}
+include .~(W.derive (type boxed_val['a]))
+
+type pair_req = {a : int; b : int}
+include .~(W.derive (type pair_req))
+
+(* Regression [HIGH #3]: custom Wire encoder that throws on item #2 during P.map
+   after item #1 has already been dispatched to a worker. *)
+type flaky_req = {value : int; fail_encode : bool}
+
+implicit module Flaky_req_wire : W.S with type t = flaky_req = struct
+  type t = flaky_req
+  let write (w : W.Writer.t @ local) (x : t) =
+    match x.fail_encode with
+    | true -> raise (Failure "encoder-boom")
+    | false -> W.Writer.svarint w x.value
+  let read (r : W.Reader.t @ local) : t =
+    {value = W.Reader.svarint r; fail_encode = false}
+end
+
+let assert_true msg cond =
+  match cond with
+  | true -> ()
+  | false -> raise (Failure (S.append "ASSERTION FAILED: " msg))
+
+let burn_work n =
+  let loop i acc =
+    match Int.equal i 0 with
+    | true -> acc
+    | false -> loop (Int.sub i 1) (Int.band (Int.add (Int.mul acc 1103515245) 12345) 2147483647)
+  in
+  loop n 1
+
+let pid_task = .~(P.fn .< fun (x : int) ->
+  let _ = burn_work 50000 in
+  (P.pid (), Int.mul x x)
+>.)
+
+let tree_sum_task = .~(P.fn .< fun (b : boxed_val[tree]) ->
+  let sum tr =
+    match tr with
+    | Leaf n -> n
+    | Node *(a, c) -> Int.add (sum a) (sum c)
+  in
+  (b.tag, sum b.inner)
+>.)
+
+let big_payload_task = P.task "big_payload" (fun (req : job_req) ->
+  let n = S.length req.payload in
+  let loop i acc =
+    match Int.lt i n with
+    | false -> acc
+    | true ->
+      let code = Char.code (String.get req.payload i) in
+      loop (Int.add i 1) (Int.band (Int.add acc code) 1073741823)
+  in
+  Checksum (n, loop 0 0))
+
+let exn_task = P.task "exn_task" (fun (x : int) ->
+  match Int.lt x 0 with
+  | true -> raise (Failure "negative-input")
+  | false -> Computed (P.pid (), Int.add x 100))
+
+let crash_task = P.task "crash_task" (fun (x : int) ->
+  match Int.equal x 999 with
+  | true -> exit 7
+  | false -> Int.mul x 2)
+
+let fast_add_task = .~(P.fn .< fun (r : pair_req) -> Int.add (Int.mul r.a 3) r.b >.)
+
+let flaky_task = P.task "flaky_task" (fun (r : flaky_req) -> Int.add r.value 1)
+
+(* Regression [HIGH #3]: same-pool re-entry during real OS worker submit/await & map_ok. *)
+let active_pool_ref : ptr[option[P.t]] = Ptr.make None
+
+type reentrant_req = {rr_a : int; rr_label : string}
+type reentrant_rep = {rr_total : int; rr_label : string}
+
+implicit module Reentrant_req_wire : W.S with type t = reentrant_req = struct
+  type t = reentrant_req
+  let write (w : W.Writer.t @ local) (x : t) =
+    W.Writer.svarint w x.rr_a;
+    let nested =
+      match active_pool_ref.* with
+      | None -> 0
+      | Some pool ->
+        match P.await pool (P.submit pool fast_add_task {a = x.rr_a; b = 1}) with
+        | Ok v -> v
+        | Error _ -> raise (Failure "nested submit in encoder failed")
+    in
+    W.Writer.svarint w nested;
+    W.Writer.string w x.rr_label
+  let read (r : W.Reader.t @ local) : t =
+    let a = W.Reader.svarint r in
+    let nested = W.Reader.svarint r in
+    let lbl = W.Reader.string r in
+    {rr_a = Int.add a nested; rr_label = lbl}
+end
+
+implicit module Reentrant_rep_wire : W.S with type t = reentrant_rep = struct
+  type t = reentrant_rep
+  let write (w : W.Writer.t @ local) (x : t) =
+    W.Writer.svarint w x.rr_total;
+    W.Writer.string w x.rr_label
+  let read (r : W.Reader.t @ local) : t =
+    let total = W.Reader.svarint r in
+    let extra =
+      match active_pool_ref.* with
+      | None -> 0
+      | Some pool ->
+        match P.await pool (P.submit pool fast_add_task {a = 2; b = 4}) with
+        | Ok v -> v
+        | Error _ -> raise (Failure "nested submit in decoder failed")
+    in
+    let lbl = W.Reader.string r in
+    {rr_total = Int.add total extra; rr_label = lbl}
+end
+
+let reentrant_pool_task = P.task "reentrant_pool_task" (fun (req : reentrant_req) ->
+  {rr_total = Int.add req.rr_a 100; rr_label = req.rr_label})
+
+(* Regression [HIGH]: 1-worker pool where custom Wire encoder submits a nested side job
+   without awaiting it must encode each slot strictly once (no infinite re-encode loop). *)
+let side_pool_ref : ptr[option[P.t]] = Ptr.make None
+let side_encode_calls = Ptr.make 0
+let side_saved_handles : ptr[list[P.handle[int]]] = Ptr.make []
+
+type side_req = {sr_n : int}
+
+implicit module Side_req_wire : W.S with type t = side_req = struct
+  type t = side_req
+  let write (w : W.Writer.t @ local) (x : t) =
+    side_encode_calls.* <- Int.add side_encode_calls.* 1;
+    (match side_pool_ref.* with
+     | None -> ()
+     | Some pool ->
+       let h = P.submit pool fast_add_task {a = x.sr_n; b = 2} in
+       side_saved_handles.* <- Cons (Box.make (h, side_saved_handles.*)));
+    W.Writer.svarint w x.sr_n
+  let read (r : W.Reader.t @ local) : t =
+    {sr_n = W.Reader.svarint r}
+end
+
+let side_map_task = P.task "side_map_task" (fun (req : side_req) -> Int.add req.sr_n 1)
+
+let dup_before_main_rejected = Ptr.make false
+
+let make_big_string size =
+  let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" in
+  let rec_build cur =
+    match Int.ge (S.length cur) size with
+    | true -> String.sub cur 0 size
+    | false -> rec_build (S.append cur cur)
+  in
+  rec_build chunk
+
+let show_err (e : P.error) =
+  match e with
+  | P.Worker_exited c -> S.append "Worker_exited " (Int.to_string c)
+  | P.Worker_signaled s -> S.append "Worker_signaled " (Int.to_string s)
+  | P.Worker_failed m -> S.append "Worker_failed " m
+  | P.Decode_error m -> S.append "Decode_error " m
+
+let run_suite (_ : unit) =
+  let parent_pid = P.pid () in
+  let is_os_backend = Core.Bool.not (Int.equal parent_pid 0) in
+  assert_true "cpu_count >= 1" (Int.ge (P.cpu_count ()) 1);
+
+  (* 1. Multi-worker map_ok with Parallel.Pool.fn, proving distinct OS PIDs & exact order *)
+  P.with_pool 3 (fun pool ->
+    let inputs = [1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12] in
+    let results =
+      match P.map_ok pool pid_task inputs with
+      | Ok rs -> rs
+      | Error e -> raise (Failure (S.append "map_ok failed: " (show_err e)))
+    in
+    let squares = L.map (fun pair -> match pair with _, sq -> sq) results in
+    let expected = [1; 4; 9; 16; 25; 36; 49; 64; 81; 100; 121; 144] in
+    assert_true "order preserved" (L.equal Int.equal squares expected);
+    (match is_os_backend with
+     | false -> ()
+     | true ->
+       let pids = L.map (fun pair -> match pair with wp, _ -> wp) results in
+       let all_child = L.for_all (fun wp -> Core.Bool.not (Int.equal wp parent_pid)) pids in
+       assert_true "all tasks ran in child worker PIDs" all_child;
+       let uniq = L.dedup Int.compare pids in
+       assert_true "tasks distributed across >= 2 distinct worker PIDs" (Int.ge (L.length uniq) 2));
+
+    (* 2. Derived recursive + parameterised Wire types via Parallel.Pool.fn *)
+    let t = Node (Box.make (Leaf 10, Node (Box.make (Leaf 20, Leaf 12)))) in
+    (match P.await pool (P.submit pool tree_sum_task {tag = "root"; inner = t}) with
+     | Ok ("root", 42) -> ()
+     | _ -> raise (Failure "tree_sum_task mismatch"));
+
+    (* 3. wait_any with multiple submitted handles *)
+    let hs = [P.submit pool pid_task 3; P.submit pool pid_task 4; P.submit pool pid_task 5] in
+    let collect rem acc =
+      match rem with
+      | [] -> acc
+      | _ ->
+        match P.wait_any pool rem with
+        | None -> raise (Failure "wait_any returned None on non-empty list")
+        | Some (idx, Ok (_, sq)) ->
+          let rest =
+            L.filter_map
+              (fun pair -> match pair with i, h -> match Int.equal i idx with true -> None | false -> Some h)
+              (L.mapi (fun i h -> (i, h)) rem)
+          in
+          collect rest (Cons (Box.make (sq, acc)))
+        | Some (_, Error _) -> raise (Failure "wait_any task failed")
+    in
+    let got_wait_any = L.sort Int.compare (collect hs []) in
+    assert_true "wait_any got all 3 results" (L.equal Int.equal got_wait_any [9; 16; 25]);
+
+    (* 4. > 1 MiB payload round-trip without pipe buffer deadlock *)
+    let big_size = 1200000 in
+    let big = make_big_string big_size in
+    let expected_sum =
+      let loop i acc =
+        match Int.lt i big_size with
+        | false -> acc
+        | true ->
+          loop (Int.add i 1) (Int.band (Int.add acc (Char.code (String.get big i))) 1073741823)
+      in
+      loop 0 0
+    in
+    (match P.await pool (P.submit pool big_payload_task {id = 1; payload = big}) with
+     | Ok (Checksum (got_len, got_sum)) ->
+       assert_true "big payload len" (Int.equal got_len big_size);
+       assert_true "big payload checksum" (Int.equal got_sum expected_sum)
+     | _ -> raise (Failure "big_payload_task failed"));
+
+    (* 5. Task exception recovery: worker catches exception and stays healthy for next tasks *)
+    let exn_res = P.map pool exn_task [-1; 1; -2; 2; 3] in
+    (match exn_res with
+     | [Error (P.Worker_failed "Failure: negative-input");
+        Ok (Computed (_, 101));
+        Error (P.Worker_failed "Failure: negative-input");
+        Ok (Computed (_, 102));
+        Ok (Computed (_, 103))] -> ()
+     | _ -> raise (Failure "exception recovery mismatch"));
+
+    (* 6. Worker crash (exit 7) recovery on OS backends: replacement worker handles queued/subsequent tasks *)
+    (match is_os_backend with
+     | false -> ()
+     | true ->
+       let crash_res = P.map pool crash_task [999; 10; 20; 30; 40] in
+       match crash_res with
+       | [Error (P.Worker_exited 7); Ok 20; Ok 40; Ok 60; Ok 80] -> ()
+       | _ -> raise (Failure "crash recovery mismatch"));
+
+    (* 7. Steady-state hot-path test: warm up, then 1,500 round-trips on small derived record *)
+    let run_rt i =
+      match P.await pool (P.submit pool fast_add_task {a = i; b = 7}) with
+      | Ok v -> assert_true "fast_add result" (Int.equal v (Int.add (Int.mul i 3) 7))
+      | Error _ -> raise (Failure "fast_add failed")
+    in
+    let rec_loop i limit =
+      match Int.lt i limit with
+      | false -> ()
+      | true -> run_rt i; rec_loop (Int.add i 1) limit
+    in
+    rec_loop 0 50;
+    let iters = match is_os_backend with true -> 1500 | false -> 200 in
+    let t0 = P.monotonic_ns () in
+    rec_loop 0 iters;
+    let t1 = P.monotonic_ns () in
+    let dt_ns = Int.sub t1 t0 in
+    (match is_os_backend, Int.gt dt_ns 0 with
+     | true, true ->
+       let rps = Int.div (Int.mul iters 1000000000) dt_ns in
+       print_endline (S.concat "" ["STEADY_STATE_RPS="; Int.to_string rps])
+     | _ -> ());
+
+    (* 7b. Warm batch map_ok across all 3 workers *)
+    let batch_n = match is_os_backend with true -> 300 | false -> 60 in
+    let mk_batch i acc =
+      match Int.lt i 0 with
+      | true -> acc
+      | false -> mk_batch (Int.sub i 1) (Cons (Box.make ({a = i; b = 11}, acc)))
+    in
+    let batch_in = mk_batch (Int.sub batch_n 1) [] in
+    match P.map_ok pool fast_add_task batch_in with
+    | Error e -> raise (Failure (S.append "warm batch map_ok failed: " (show_err e)))
+    | Ok outs ->
+      assert_true "warm batch length" (Int.equal (L.length outs) batch_n);
+      let check_outs i rest =
+        match rest with
+        | [] -> ()
+        | Cons *(v, tl) ->
+          assert_true "warm batch value" (Int.equal v (Int.add (Int.mul i 3) 11));
+          check_outs (Int.add i 1) tl
+      in
+      check_outs 0 outs;
+
+    (* 7c. Regression [HIGH #3]: throwing Wire encoder on item #2 during P.map after item #1
+       was already dispatched must not strand workers; pool stays usable and with_pool reaps all. *)
+    let enc_threw =
+      match
+        P.map pool flaky_task
+          [{value = 10; fail_encode = false};
+           {value = 20; fail_encode = true};
+           {value = 30; fail_encode = false}]
+      with
+      | _ -> false
+      | exception Failure "encoder-boom" -> true
+    in
+    assert_true "flaky encoder threw during map" enc_threw;
+    (match P.map_ok pool flaky_task [{value = 1; fail_encode = false}; {value = 2; fail_encode = false}] with
+     | Ok [2; 3] -> ()
+     | _ -> raise (Failure "pool not healthy after map encoder exception"));
+
+    (* 7d. Regression [HIGH #3]: same-pool re-entry from user Wire encoder & decoder during
+       both submit/await and map_ok must never corrupt outer tx/rx buffers. *)
+    active_pool_ref.* <- Some pool;
+    (match P.await pool (P.submit pool reentrant_pool_task {rr_a = 5; rr_label = "outer-ok"}) with
+     | Ok rep ->
+       (* 5 + (5*3 + 1) = 21 -> +100 = 121 -> +(2*3 + 4) = 131 *)
+       assert_true "reentrant submit/await total" (Int.equal rep.rr_total 131);
+       assert_true "reentrant submit/await label" (S.equal rep.rr_label "outer-ok")
+     | Error e ->
+       active_pool_ref.* <- None;
+       raise (Failure (S.append "reentrant submit/await failed: " (show_err e))));
+    (match P.map_ok pool reentrant_pool_task [{rr_a = 1; rr_label = "m1"}; {rr_a = 2; rr_label = "m2"}] with
+     | Ok [r1; r2] ->
+       (* a=1: 1 + 4 + 100 + 10 = 115; a=2: 2 + 7 + 100 + 10 = 119 *)
+       assert_true "reentrant map r1" (Int.equal r1.rr_total 115);
+       assert_true "reentrant map r1 label" (S.equal r1.rr_label "m1");
+       assert_true "reentrant map r2" (Int.equal r2.rr_total 119);
+       assert_true "reentrant map r2 label" (S.equal r2.rr_label "m2")
+     | _ ->
+       active_pool_ref.* <- None;
+       raise (Failure "reentrant map_ok mismatch"));
+    active_pool_ref.* <- None);
+
+  (* 7e. Regression [HIGH]: 1-worker pool with encoder submitting nested side jobs without
+     awaiting them inside the encoder must encode each slot strictly once and complete cleanly. *)
+  P.with_pool 1 (fun pool1 ->
+    side_pool_ref.* <- Some pool1;
+    side_encode_calls.* <- 0;
+    side_saved_handles.* <- [];
+    (match P.map_ok pool1 side_map_task [{sr_n = 10}; {sr_n = 20}; {sr_n = 30}] with
+     | Ok xs ->
+       assert_true "1-worker side-job map_ok results" (L.equal Int.equal xs [11; 21; 31])
+     | Error e ->
+       side_pool_ref.* <- None;
+       raise (Failure (S.append "1-worker side-job map_ok failed: " (show_err e))));
+    side_pool_ref.* <- None;
+    assert_true "encode_slot called strictly once per slot" (Int.equal side_encode_calls.* 3);
+    let awaited =
+      L.map
+        (fun h ->
+           match P.await pool1 h with
+           | Ok v -> v
+           | Error e -> raise (Failure (S.append "side handle await failed: " (show_err e))))
+        (L.rev side_saved_handles.*)
+    in
+    assert_true "side handles returned exact expected values" (L.equal Int.equal awaited [32; 62; 92]));
+
+  (* 8. Duplicate task name rejected before main AND post-main registration rejected *)
+  assert_true "duplicate task rejected before main" dup_before_main_rejected.*;
+  let post_main_rejected =
+    match P.task "late_task" (fun (x : int) -> x) with
+    | _ -> false
+    | exception Invalid_argument _ -> true
+  in
+  assert_true "post-main task registration rejected" post_main_rejected;
+
+  (* 9. with_pool cleanup on parent body exception (including uncaught map encoder throw) *)
+  let body_threw =
+    match P.with_pool 2 (fun pool ->
+      let _ = P.submit pool pid_task 2 in
+      raise (Failure "parent-abort"))
+    with
+    | () -> false
+    | exception Failure "parent-abort" -> true
+  in
+  assert_true "with_pool propagated parent exception" body_threw;
+  let map_abort_threw =
+    match P.with_pool 2 (fun pool ->
+      let _ =
+        P.map pool flaky_task
+          [{value = 1; fail_encode = false}; {value = 2; fail_encode = true}]
+      in
+      ())
+    with
+    | () -> false
+    | exception Failure "encoder-boom" -> true
+  in
+  assert_true "with_pool cleaned up after uncaught map encoder throw" map_abort_threw;
+
+  print_endline "PARALLEL_E2E_OK"
+
+let _ =
+  let _ = pid_task in
+  let _ = tree_sum_task in
+  let _ = big_payload_task in
+  let _ = exn_task in
+  let _ = crash_task in
+  let _ = fast_add_task in
+  let _ = flaky_task in
+  let _ = reentrant_pool_task in
+  let _ = side_map_task in
+  (match P.task "big_payload" (fun (x : int) -> x) with
+   | _ -> ()
+   | exception Invalid_argument _ -> dup_before_main_rejected.* <- true);
+  P.main run_suite

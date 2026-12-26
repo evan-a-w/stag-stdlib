@@ -1,0 +1,3 @@
+val derive : Stag.Type.t['a] -> list[Stag.Toplevel.t]
+val derive_as : string -> Stag.Type.t['a] -> list[Stag.Toplevel.t]
+val derive_decl : Stag.Toplevel.t -> list[Stag.Toplevel.t]

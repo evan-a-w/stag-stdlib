@@ -1,0 +1,817 @@
+module P = Sys
+module H = Core.Hashtbl
+module Q = Core.Queue
+module L = Core.List
+module S = Core.String
+
+type buf = P.buf
+
+let buf_create n = P.buf_create n
+let buf_free b = P.buf_free b
+let buf_clear (b @ local) = P.buf_clear b
+let buf_len (b @ local) = P.buf_len b
+let buf_write_u8 (b @ local) v = P.buf_write_u8 b v
+let buf_write_u16le (b @ local) v = P.buf_write_u16le b v
+let buf_write_u32le (b @ local) v = P.buf_write_u32le b v
+let buf_write_i64le (b @ local) v = P.buf_write_i64le b v
+let buf_write_uvarint (b @ local) v = P.buf_write_uvarint b v
+let buf_write_svarint (b @ local) v = P.buf_write_svarint b v
+let buf_write_bytes (b @ local) s = P.buf_write_bytes b s
+let buf_read_u8 (b @ local) pos = P.buf_read_u8 b pos
+let buf_read_u16le (b @ local) pos = P.buf_read_u16le b pos
+let buf_read_u32le (b @ local) pos = P.buf_read_u32le b pos
+let buf_read_i64le (b @ local) pos = P.buf_read_i64le b pos
+let buf_read_bytes (b @ local) pos len = P.buf_read_bytes b pos len
+let buf_to_string (b @ local) = P.buf_to_string b
+let buf_set_string (b @ local) s = P.buf_set_string b s
+
+type error =
+  | Worker_exited of int
+  | Worker_signaled of int
+  | Worker_failed of string
+  | Decode_error of string
+
+type job_id = int
+type handler = {run : buf -> buf -> unit}
+
+let worker_env_key = "STAG_PARALLEL_WORKER"
+let table_env_key = "STAG_PARALLEL_TABLE"
+
+let outcome_to_error outcome =
+  match outcome with
+  | P.Exited code -> Worker_exited code
+  | P.Signaled sig_ -> Worker_signaled sig_
+  | P.Timed_out -> Worker_failed "Worker timed out"
+
+let worker_loop table_sig (h : handler) =
+  (match P.env table_env_key with
+   | Some expected ->
+     (match S.equal expected table_sig with
+      | true -> ()
+      | false ->
+        let _ =
+          P.write_stderr
+            (S.concat "" ["parallel worker task table mismatch: expected "; expected; ", got "; table_sig; "\n"])
+        in
+        exit 1)
+   | None -> ());
+  let rx = P.buf_create 4096 in
+  let tx = P.buf_create 4096 in
+  let loop (_ : unit) =
+    let keep_going =
+      region_
+        match P.worker_ipc_read_buf rx with
+        | Ok false -> false
+        | Error msg ->
+          let _ = P.write_stderr (S.concat "" ["parallel worker IPC read error: "; msg; "\n"]) in
+          P.buf_free rx;
+          P.buf_free tx;
+          exit 1
+        | Ok true ->
+          P.buf_clear tx;
+          h.run rx tx;
+          match P.worker_ipc_write_buf tx with
+          | Ok () -> true
+          | Error _ ->
+            P.buf_free rx;
+            P.buf_free tx;
+            exit 1
+    in
+    match keep_going with
+    | true -> loop ()
+    | false ->
+      P.buf_free rx;
+      P.buf_free tx;
+      exit 0
+  in
+  loop ()
+
+let cpu_count (_ : unit) = P.cpu_count ()
+let pid (_ : unit) = P.pid ()
+let monotonic_ns (_ : unit) = P.monotonic_ns ()
+
+let main_entered = Ptr.make false
+
+let main table_sig (h : handler) entry =
+  match P.env worker_env_key with
+  | Some "1" -> worker_loop table_sig h
+  | _ ->
+    main_entered.* <- true;
+    entry ()
+
+type queued_job = {
+  id : int;
+  frame : string;
+  attempts_left : int;
+}
+
+type send_outcome =
+  | Sent
+  | No_idle of int
+  | Send_failed
+
+type worker_pool = {
+  argv : array[string];
+  extra_env : list[string * string];
+  closed : ptr[bool];
+  next_id : ptr[int];
+  buf_pool : array[P.buf];
+  dispatch_tx : P.buf;
+  (* Single authoritative registry of every live worker owned by this pool. *)
+  all_workers : H.t[int, P.worker];
+  idle : Q.t[P.worker];
+  busy : H.t[int, P.worker * int];
+  queue : Q.t[queued_job];
+  pending : H.t[int, unit];
+  completed : H.t[int, result[string, error]];
+}
+
+type inline_pool = {
+  handler : handler;
+  closed : ptr[bool];
+  next_id : ptr[int];
+  buf_pool : array[P.buf];
+  results : H.t[int, string];
+}
+
+type raw_pool =
+  | Workers of worker_pool
+  | Inline of inline_pool
+
+let acquire_from (pool_bufs : array[P.buf]) cap =
+  match Array.pop pool_bufs with
+  | Some b -> P.buf_clear b; b
+  | None -> P.buf_create cap
+
+let release_to (closed : ptr[bool]) (pool_bufs : array[P.buf]) (b : P.buf) =
+  P.buf_clear b;
+  match closed.*, Int.lt (Array.length pool_bufs) 16 with
+  | false, true -> Array.push pool_bufs b
+  | _ -> P.buf_free b
+
+let free_all_bufs (pool_bufs : array[P.buf]) =
+  let rec_free (_ : unit) =
+    match Array.pop pool_bufs with
+    | None -> ()
+    | Some b -> P.buf_free b; rec_free ()
+  in
+  rec_free ()
+
+let acquire_buf (pool : raw_pool) =
+  match pool with
+  | Workers wp -> acquire_from wp.buf_pool 4096
+  | Inline ip -> acquire_from ip.buf_pool 256
+
+let release_buf (pool : raw_pool) (b : P.buf) =
+  match pool with
+  | Workers wp -> release_to wp.closed wp.buf_pool b
+  | Inline ip -> release_to ip.closed ip.buf_pool b
+
+let close_worker_quiet w =
+  let _ = P.worker_close w in
+  ()
+
+let close_tracked_worker (pool : worker_pool) w =
+  H.remove pool.all_workers (P.worker_id w);
+  close_worker_quiet w
+
+let close_workers (pool : worker_pool) =
+  match pool.closed.* with
+  | true -> ()
+  | false ->
+    pool.closed.* <- true;
+    L.iter (fun pair -> match pair with _, w -> close_worker_quiet w) (H.to_list pool.all_workers);
+    H.clear pool.all_workers;
+    Q.clear pool.idle;
+    H.clear pool.busy;
+    Q.clear pool.queue;
+    H.clear pool.pending;
+    H.clear pool.completed;
+    free_all_bufs pool.buf_pool;
+    P.buf_free pool.dispatch_tx
+
+let close_inline (pool : inline_pool) =
+  match pool.closed.* with
+  | true -> ()
+  | false ->
+    pool.closed.* <- true;
+    H.clear pool.results;
+    free_all_bufs pool.buf_pool
+
+let close (pool : raw_pool) =
+  match pool with
+  | Workers wp -> close_workers wp
+  | Inline ip -> close_inline ip
+
+let create_inline (h : handler) =
+  Inline {
+    handler = h;
+    closed = Ptr.make false;
+    next_id = Ptr.make 1;
+    buf_pool = [|P.buf_create 256; P.buf_create 256|];
+    results = H.create 16;
+  }
+
+let create workers table_sig (h : handler) =
+  match Int.lt workers 1 with
+  | true -> raise (Invalid_argument "Parallel.Pool.with_pool: workers must be >= 1")
+  | false ->
+    match P.env worker_env_key with
+    | Some "1" -> create_inline h
+    | _ ->
+      match main_entered.* with
+      | false ->
+        raise
+          (Invalid_argument
+             "Parallel.Pool.with_pool: wrap your program entry point in Parallel.Pool.main (or use Parallel.Pool.with_inline_pool in tests)")
+      | true ->
+        let argv =
+          match P.worker_argv () with
+          | Ok a -> a
+          | Error e -> raise (Sys_error e)
+        in
+        let extra_env = [(worker_env_key, "1"); (table_env_key, table_sig)] in
+        let all_workers = H.create (Int.mul workers 2) in
+        let idle = Q.create () in
+        let spawn_all remaining =
+          match Int.equal remaining 0 with
+          | true -> ()
+          | false ->
+            match P.spawn_worker argv extra_env with
+            | Ok w ->
+              H.set all_workers (P.worker_id w) w;
+              Q.enqueue idle w;
+              spawn_all (Int.sub remaining 1)
+            | Error e ->
+              L.iter (fun pair -> match pair with _, w -> close_worker_quiet w) (H.to_list all_workers);
+              H.clear all_workers;
+              raise (Sys_error e)
+        in
+        spawn_all workers;
+        Workers {
+          argv = argv;
+          extra_env = extra_env;
+          closed = Ptr.make false;
+          next_id = Ptr.make 1;
+          buf_pool = [|P.buf_create 4096; P.buf_create 4096; P.buf_create 256|];
+          dispatch_tx = P.buf_create 4096;
+          all_workers = all_workers;
+          idle = idle;
+          busy = H.create 16;
+          queue = Q.create ();
+          pending = H.create 32;
+          completed = H.create 32;
+        }
+
+let check_open (pool : worker_pool) op =
+  match pool.closed.* with
+  | true -> raise (Invalid_argument (S.concat "" ["Parallel.Pool."; op; ": pool is closed"]))
+  | false -> ()
+
+let check_inline_open (pool : inline_pool) op =
+  match pool.closed.* with
+  | true -> raise (Invalid_argument (S.concat "" ["Parallel.Pool."; op; ": pool is closed"]))
+  | false -> ()
+
+let fail_all_queued (pool : worker_pool) reason =
+  let loop (_ : unit) =
+    match Q.dequeue pool.queue with
+    | None -> ()
+    | Some job ->
+      H.set pool.completed job.id (Error (Worker_failed reason));
+      loop ()
+  in
+  loop ()
+
+let try_respawn (pool : worker_pool) =
+  match pool.closed.* with
+  | true -> false
+  | false ->
+    match P.spawn_worker pool.argv pool.extra_env with
+    | Ok fresh ->
+      H.set pool.all_workers (P.worker_id fresh) fresh;
+      Q.enqueue pool.idle fresh;
+      true
+    | Error _ -> false
+
+(* Send the bytes in [tx] to an idle worker with a persistent retry budget [attempts_left].
+   Decrements [attempts_left] across respawns so a failing job cannot retry indefinitely. *)
+let send_buf_to_idle (pool : worker_pool) job_id (tx : P.buf) attempts_left =
+  let loop rem =
+    match Q.dequeue pool.idle with
+    | None -> No_idle rem
+    | Some w ->
+      match P.worker_send_buf w tx with
+      | Ok () ->
+        H.set pool.busy (P.worker_id w) (w, job_id);
+        Sent
+      | Error err ->
+        close_tracked_worker pool w;
+        let _ = try_respawn pool in
+        match Int.gt rem 0 with
+        | true -> loop (Int.sub rem 1)
+        | false ->
+          H.set pool.completed job_id
+            (Error (Worker_failed (S.append "Failed to send task to worker: " err)));
+          Send_failed
+  in
+  loop attempts_left
+
+let dispatch_queued (pool : worker_pool) =
+  let loop (_ : unit) =
+    match Q.is_empty pool.queue, Q.is_empty pool.idle with
+    | false, false ->
+      (match Q.dequeue pool.queue with
+       | None -> ()
+       | Some job ->
+         P.buf_set_string pool.dispatch_tx job.frame;
+         (match send_buf_to_idle pool job.id pool.dispatch_tx job.attempts_left with
+          | Sent | Send_failed -> ()
+          | No_idle rem -> Q.enqueue pool.queue {id = job.id; frame = job.frame; attempts_left = rem});
+         loop ())
+    | false, true ->
+      (match H.is_empty pool.busy with
+       | true ->
+         (match try_respawn pool with
+          | true -> loop ()
+          | false -> fail_all_queued pool "All workers exited and respawn failed")
+       | false -> ())
+    | _ -> ()
+  in
+  loop ()
+
+(* Wait for any busy worker to finish. If its job_id equals [direct_target], leave
+   its reply payload directly inside [rx] (zero string copy!) and return
+   [Some (job_id, Ok () | Error e)]. Otherwise stash in [pool.completed] and return [None]. *)
+let step_for (pool : worker_pool) direct_target (ids_buf : P.buf) (rx : P.buf) =
+  P.buf_clear ids_buf;
+  H.iter (fun wid _ -> P.buf_write_i64le ids_buf wid) pool.busy;
+  match Int.equal (P.buf_len ids_buf) 0 with
+  | true ->
+    dispatch_queued pool;
+    None
+  | false ->
+    match P.worker_recv_any_buf ids_buf (-1) rx with
+    | Error msg -> raise (Sys_error msg)
+    | Ok None -> None
+    | Ok (Some (w, Ok ())) ->
+      let wid = P.worker_id w in
+      let direct =
+        match H.find pool.busy wid with
+        | None ->
+          close_tracked_worker pool w;
+          None
+        | Some (_, job_id) ->
+          H.remove pool.busy wid;
+          Q.enqueue pool.idle w;
+          match Int.equal job_id direct_target with
+          | true -> Some (job_id, Ok ())
+          | false ->
+            H.set pool.completed job_id (Ok (P.buf_to_string rx));
+            None
+      in
+      dispatch_queued pool;
+      direct
+    | Ok (Some (w, Error outcome)) ->
+      let wid = P.worker_id w in
+      let direct =
+        match H.find pool.busy wid with
+        | None ->
+          close_tracked_worker pool w;
+          None
+        | Some (_, job_id) ->
+          H.remove pool.busy wid;
+          close_tracked_worker pool w;
+          let err = outcome_to_error outcome in
+          let _ = try_respawn pool in
+          match Int.equal job_id direct_target with
+          | true -> Some (job_id, Error err)
+          | false ->
+            H.set pool.completed job_id (Error err);
+            None
+      in
+      dispatch_queued pool;
+      direct
+
+let submit_buf_workers (pool : worker_pool) (tx : P.buf) =
+  check_open pool "submit";
+  let id = pool.next_id.* in
+  pool.next_id.* <- Int.add id 1;
+  H.set pool.pending id ();
+  let outcome =
+    match Q.is_empty pool.queue with
+    | true -> send_buf_to_idle pool id tx 2
+    | false -> No_idle 2
+  in
+  (match outcome with
+   | Sent | Send_failed -> ()
+   | No_idle rem ->
+     Q.enqueue pool.queue {id = id; frame = P.buf_to_string tx; attempts_left = rem};
+     dispatch_queued pool);
+  id
+
+let submit_buf (pool : raw_pool) (tx : P.buf) =
+  match pool with
+  | Workers wp -> submit_buf_workers wp tx
+  | Inline ip ->
+    check_inline_open ip "submit";
+    let id = ip.next_id.* in
+    ip.next_id.* <- Int.add id 1;
+    let rx = acquire_from ip.buf_pool 256 in
+    match
+      ip.handler.run tx rx;
+      H.set ip.results id (P.buf_to_string rx);
+      id
+    with
+    | res -> release_to ip.closed ip.buf_pool rx; res
+    | exception e -> release_to ip.closed ip.buf_pool rx; raise e
+
+let await_buf_workers (pool : worker_pool) id (rx : P.buf) =
+  check_open pool "await";
+  (match H.mem pool.pending id with
+   | true -> ()
+   | false -> raise (Invalid_argument "Parallel.Pool.await: unknown or already-awaited handle"));
+  let ids_buf = acquire_from pool.buf_pool 256 in
+  let loop (_ : unit) =
+    match H.find pool.completed id with
+    | Some (Ok frame) ->
+      H.remove pool.completed id;
+      H.remove pool.pending id;
+      P.buf_set_string rx frame;
+      Ok ()
+    | Some (Error e) ->
+      H.remove pool.completed id;
+      H.remove pool.pending id;
+      Error e
+    | None ->
+      dispatch_queued pool;
+      match H.find pool.completed id with
+      | Some _ -> loop ()
+      | None ->
+        match step_for pool id ids_buf rx with
+        | Some (_, res) ->
+          H.remove pool.pending id;
+          res
+        | None -> loop ()
+  in
+  match loop () with
+  | res -> release_to pool.closed pool.buf_pool ids_buf; res
+  | exception e -> release_to pool.closed pool.buf_pool ids_buf; raise e
+
+let await_buf (pool : raw_pool) id (rx : P.buf) =
+  match pool with
+  | Workers wp -> await_buf_workers wp id rx
+  | Inline ip ->
+    check_inline_open ip "await";
+    match H.find ip.results id with
+    | None -> raise (Invalid_argument "Parallel.Pool.await: unknown or already-awaited handle")
+    | Some frame ->
+      H.remove ip.results id;
+      P.buf_set_string rx frame;
+      Ok ()
+
+let find_completed_index (pool : worker_pool) ids =
+  let loop idx rest =
+    match rest with
+    | [] -> None
+    | Cons *(id, tail) ->
+      match H.find pool.completed id with
+      | Some res -> Some (idx, id, res)
+      | None -> loop (Int.add idx 1) tail
+  in
+  loop 0 ids
+
+let find_id_index target ids =
+  let loop idx rest =
+    match rest with
+    | [] -> -1
+    | Cons *(id, tail) ->
+      match Int.equal id target with
+      | true -> idx
+      | false -> loop (Int.add idx 1) tail
+  in
+  loop 0 ids
+
+let wait_any_buf_workers (pool : worker_pool) ids (rx : P.buf) =
+  check_open pool "wait_any";
+  match ids with
+  | [] -> None
+  | _ ->
+    L.iter
+      (fun id ->
+         match H.mem pool.pending id with
+         | true -> ()
+         | false ->
+           raise (Invalid_argument "Parallel.Pool.wait_any: unknown or already-awaited handle"))
+      ids;
+    let ids_buf = acquire_from pool.buf_pool 256 in
+    let loop (_ : unit) =
+      match find_completed_index pool ids with
+      | Some (idx, id, Ok frame) ->
+        H.remove pool.completed id;
+        H.remove pool.pending id;
+        P.buf_set_string rx frame;
+        Some (idx, Ok ())
+      | Some (idx, id, Error e) ->
+        H.remove pool.completed id;
+        H.remove pool.pending id;
+        Some (idx, Error e)
+      | None ->
+        dispatch_queued pool;
+        match find_completed_index pool ids with
+        | Some _ -> loop ()
+        | None ->
+          P.buf_clear ids_buf;
+          H.iter (fun wid _ -> P.buf_write_i64le ids_buf wid) pool.busy;
+          match Int.equal (P.buf_len ids_buf) 0 with
+          | true -> loop ()
+          | false ->
+            match P.worker_recv_any_buf ids_buf (-1) rx with
+            | Error msg -> raise (Sys_error msg)
+            | Ok None -> loop ()
+            | Ok (Some (w, Ok ())) ->
+              let wid = P.worker_id w in
+              let found =
+                match H.find pool.busy wid with
+                | None -> close_tracked_worker pool w; None
+                | Some (_, job_id) ->
+                  H.remove pool.busy wid;
+                  Q.enqueue pool.idle w;
+                  let idx = find_id_index job_id ids in
+                  match Int.ge idx 0 with
+                  | true ->
+                    H.remove pool.pending job_id;
+                    Some (idx, Ok ())
+                  | false ->
+                    H.set pool.completed job_id (Ok (P.buf_to_string rx));
+                    None
+              in
+              dispatch_queued pool;
+              (match found with Some x -> Some x | None -> loop ())
+            | Ok (Some (w, Error outcome)) ->
+              let wid = P.worker_id w in
+              let found =
+                match H.find pool.busy wid with
+                | None -> close_tracked_worker pool w; None
+                | Some (_, job_id) ->
+                  H.remove pool.busy wid;
+                  close_tracked_worker pool w;
+                  let err = outcome_to_error outcome in
+                  let _ = try_respawn pool in
+                  let idx = find_id_index job_id ids in
+                  match Int.ge idx 0 with
+                  | true ->
+                    H.remove pool.pending job_id;
+                    Some (idx, Error err)
+                  | false ->
+                    H.set pool.completed job_id (Error err);
+                    None
+              in
+              dispatch_queued pool;
+              (match found with Some x -> Some x | None -> loop ())
+    in
+    match loop () with
+    | res -> release_to pool.closed pool.buf_pool ids_buf; res
+    | exception e -> release_to pool.closed pool.buf_pool ids_buf; raise e
+
+let wait_any_buf (pool : raw_pool) ids (rx : P.buf) =
+  match pool with
+  | Workers wp -> wait_any_buf_workers wp ids rx
+  | Inline ip ->
+    check_inline_open ip "wait_any";
+    match ids with
+    | [] -> None
+    | Cons *(first, _) ->
+      L.iter
+        (fun id ->
+           match H.mem ip.results id with
+           | true -> ()
+           | false ->
+             raise (Invalid_argument "Parallel.Pool.wait_any: unknown or already-awaited handle"))
+        ids;
+      let frame = H.find_exn ip.results first in
+      H.remove ip.results first;
+      P.buf_set_string rx frame;
+      Some (0, Ok ())
+
+(* Zero-alloc batch map over [n] slots: leases reusable tx/rx/ids buffers from the
+   pool freelist so depth-0 runs allocate nothing while same-pool re-entry from user
+   Wire codecs remains safe. Persists per-slot retry budgets across respawns. *)
+let map_buf_workers (pool : worker_pool) n (encode_slot @ local) (decode_slot @ local) =
+  check_open pool "map";
+  match Int.le n 0 with
+  | true -> ()
+  | false ->
+    let tx = acquire_from pool.buf_pool 4096 in
+    let rx = acquire_from pool.buf_pool 4096 in
+    let ids_buf = acquire_from pool.buf_pool 256 in
+    let release_leased (_ : unit) =
+      release_to pool.closed pool.buf_pool tx;
+      release_to pool.closed pool.buf_pool rx;
+      release_to pool.closed pool.buf_pool ids_buf
+    in
+    region_
+      let next_slot = stack_ Ptr.make 0 in
+      let cur_slot_attempts = stack_ Ptr.make 2 in
+      let encoded_ready = stack_ Ptr.make false in
+      let remaining = stack_ Ptr.make n in
+      let map_workers = stack_ [||] in
+      let map_slots = stack_ [||] in
+      let remove_map_at i =
+        let last = Int.sub (Array.length map_workers) 1 in
+        (match Int.lt i last with
+         | true ->
+           map_workers.[i] <- map_workers.[last];
+           map_slots.[i] <- map_slots.[last]
+         | false -> ());
+        let _ = Array.pop map_workers in
+        let _ = Array.pop map_slots in
+        ()
+      in
+      let find_map_wid wid =
+        let len = Array.length map_workers in
+        let scan i =
+          match Int.lt i len with
+          | false -> -1
+          | true ->
+            match Int.equal (P.worker_id map_workers.[i]) wid with
+            | true -> i
+            | false -> scan (Int.add i 1)
+        in
+        scan 0 [@nontail]
+      in
+      let send_slot slot =
+        let retry (_ : unit) =
+          match Q.dequeue pool.idle with
+          | None -> false
+          | Some w ->
+            match P.worker_send_buf w tx with
+            | Ok () ->
+              Array.push map_workers w;
+              Array.push map_slots slot;
+              true
+            | Error err ->
+              close_tracked_worker pool w;
+              let _ = try_respawn pool in
+              match Int.gt cur_slot_attempts.* 0 with
+              | true ->
+                cur_slot_attempts.* <- Int.sub cur_slot_attempts.* 1;
+                retry ()
+              | false ->
+                decode_slot slot (Error (Worker_failed (S.append "Failed to send task to worker: " err)));
+                remaining.* <- Int.sub remaining.* 1;
+                true
+        in
+        retry () [@nontail]
+      in
+      let cleanup_inflight_map_workers (_ : unit) =
+        let n_mw = Array.length map_workers in
+        let rec_clean i =
+          match Int.lt i n_mw with
+          | false -> ()
+          | true ->
+            close_tracked_worker pool map_workers.[i];
+            let _ = try_respawn pool in
+            rec_clean (Int.add i 1)
+        in
+        rec_clean 0;
+        Array.clear map_workers;
+        Array.clear map_slots
+      in
+      let dispatch_slots (_ : unit) =
+        let loop (_ : unit) =
+          match Int.lt next_slot.* n, Q.is_empty pool.idle with
+          | true, false ->
+            let slot = next_slot.* in
+            (match encoded_ready.* with
+             | true -> ()
+             | false ->
+               P.buf_clear tx;
+               encode_slot slot tx;
+               encoded_ready.* <- true);
+            (match send_slot slot with
+             | true ->
+               next_slot.* <- Int.add slot 1;
+               cur_slot_attempts.* <- 2;
+               encoded_ready.* <- false;
+               loop ()
+             | false -> ())
+          | _ -> ()
+        in
+        loop () [@nontail]
+      in
+      let loop (_ : unit) =
+        match Int.equal remaining.* 0 with
+        | true -> ()
+        | false ->
+          (region_
+            dispatch_slots ();
+            match Int.equal remaining.* 0 with
+            | true -> ()
+            | false ->
+              P.buf_clear ids_buf;
+              let mw_len = Array.length map_workers in
+              let add_mw i =
+                match Int.lt i mw_len with
+                | false -> ()
+                | true ->
+                  P.buf_write_i64le ids_buf (P.worker_id map_workers.[i]);
+                  add_mw (Int.add i 1)
+              in
+              add_mw 0 [@nontail];
+              H.iter (fun wid _ -> P.buf_write_i64le ids_buf wid) pool.busy;
+              match Int.equal (P.buf_len ids_buf) 0 with
+              | true ->
+                (match try_respawn pool with
+                 | true -> ()
+                 | false ->
+                   let fail_rest (_ : unit) =
+                     match Int.lt next_slot.* n with
+                     | false -> ()
+                     | true ->
+                       let s = next_slot.* in
+                       next_slot.* <- Int.add s 1;
+                       encoded_ready.* <- false;
+                       remaining.* <- Int.sub remaining.* 1;
+                       decode_slot s (Error (Worker_failed "All workers exited and respawn failed"));
+                       fail_rest ()
+                   in
+                   fail_rest () [@nontail])
+              | false ->
+                match P.worker_recv_any_buf ids_buf (-1) rx with
+                | Error msg -> raise (Sys_error msg)
+                | Ok None -> ()
+                | Ok (Some (w, Ok ())) ->
+                  let wid = P.worker_id w in
+                  let mi = find_map_wid wid in
+                  (match Int.ge mi 0 with
+                   | true ->
+                     let slot = map_slots.[mi] in
+                     remove_map_at mi;
+                     Q.enqueue pool.idle w;
+                     remaining.* <- Int.sub remaining.* 1;
+                     decode_slot slot (Ok rx)
+                   | false ->
+                     match H.find pool.busy wid with
+                     | None -> close_tracked_worker pool w
+                     | Some (_, job_id) ->
+                       H.remove pool.busy wid;
+                       H.set pool.completed job_id (Ok (P.buf_to_string rx));
+                       Q.enqueue pool.idle w;
+                       dispatch_queued pool)
+                | Ok (Some (w, Error outcome)) ->
+                  let wid = P.worker_id w in
+                  let err = outcome_to_error outcome in
+                  let mi = find_map_wid wid in
+                  (match Int.ge mi 0 with
+                   | true ->
+                     let slot = map_slots.[mi] in
+                     remove_map_at mi;
+                     close_tracked_worker pool w;
+                     let _ = try_respawn pool in
+                     remaining.* <- Int.sub remaining.* 1;
+                     decode_slot slot (Error err)
+                   | false ->
+                     match H.find pool.busy wid with
+                     | None -> close_tracked_worker pool w
+                     | Some (_, job_id) ->
+                       H.remove pool.busy wid;
+                       close_tracked_worker pool w;
+                       H.set pool.completed job_id (Error err);
+                       let _ = try_respawn pool in
+                       dispatch_queued pool));
+          loop ()
+      in
+      match loop () with
+      | () -> release_leased ()
+      | exception e ->
+        cleanup_inflight_map_workers ();
+        release_leased ();
+        raise e
+
+let map_buf (pool : raw_pool) n (encode_slot @ local) (decode_slot @ local) =
+  match pool with
+  | Workers wp -> map_buf_workers wp n encode_slot decode_slot [@nontail]
+  | Inline ip ->
+    check_inline_open ip "map";
+    let tx = acquire_from ip.buf_pool 256 in
+    let rx = acquire_from ip.buf_pool 256 in
+    let release (_ : unit) =
+      release_to ip.closed ip.buf_pool tx;
+      release_to ip.closed ip.buf_pool rx
+    in
+    let loop i =
+      match Int.lt i n with
+      | false -> ()
+      | true ->
+        (region_
+          P.buf_clear tx;
+          encode_slot i tx;
+          P.buf_clear rx;
+          ip.handler.run tx rx;
+          decode_slot i (Ok rx));
+        loop (Int.add i 1)
+    in
+    match loop 0 with
+    | () -> release ()
+    | exception e -> release (); raise e

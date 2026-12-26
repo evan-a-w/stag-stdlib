@@ -1,0 +1,49 @@
+type buf
+
+val buf_create : int -> buf
+val buf_free : buf -> unit
+val buf_clear : buf @ local -> unit
+val buf_len : buf @ local -> int
+val buf_write_u8 : buf @ local -> int -> unit
+val buf_write_u16le : buf @ local -> int -> unit
+val buf_write_u32le : buf @ local -> int -> unit
+val buf_write_i64le : buf @ local -> int -> unit
+val buf_write_uvarint : buf @ local -> int -> unit
+val buf_write_svarint : buf @ local -> int -> unit
+val buf_write_bytes : buf @ local -> string -> unit
+val buf_read_u8 : buf @ local -> int -> int
+val buf_read_u16le : buf @ local -> int -> int
+val buf_read_u32le : buf @ local -> int -> int
+val buf_read_i64le : buf @ local -> int -> int
+val buf_read_bytes : buf @ local -> int -> int -> string
+val buf_to_string : buf @ local -> string
+val buf_set_string : buf @ local -> string -> unit
+
+type error =
+  | Worker_exited of int
+  | Worker_signaled of int
+  | Worker_failed of string
+  | Decode_error of string
+
+type raw_pool
+type job_id = int
+type handler = {run : buf -> buf -> unit}
+
+val cpu_count : unit -> int
+val pid : unit -> int
+val monotonic_ns : unit -> int
+val main : string -> handler -> (unit -> unit) -> unit
+val create : int -> string -> handler -> raw_pool
+val create_inline : handler -> raw_pool
+val close : raw_pool -> unit
+val acquire_buf : raw_pool -> buf
+val release_buf : raw_pool -> buf -> unit
+val submit_buf : raw_pool -> buf -> job_id
+val await_buf : raw_pool -> job_id -> buf -> result[unit, error]
+val wait_any_buf : raw_pool -> list[job_id] -> buf -> option[int * result[unit, error]]
+val map_buf :
+  raw_pool ->
+  int ->
+  (int -> buf -> unit) @ local ->
+  (int -> result[buf, error] -> unit) @ local ->
+  unit

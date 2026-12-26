@@ -1,0 +1,29 @@
+type task['a, 'b]
+type t
+type pool = t
+type handle['b]
+
+type error =
+  | Worker_exited of int
+  | Worker_signaled of int
+  | Worker_failed of string
+  | Decode_error of string
+
+val task : {A : Wire.S} -> {B : Wire.S} -> string -> (A.t -> B.t) -> task[A.t, B.t]
+val fn : <'a -> 'b>{} -> Stag.Expr.t
+val main : (unit -> unit) -> unit
+
+module Internal : sig
+  val fn_task : {A : Wire.S} -> {B : Wire.S} -> string -> (A.t -> B.t) -> task[A.t, B.t]
+end
+
+val cpu_count : unit -> int
+val pid : unit -> int
+val monotonic_ns : unit -> int
+val with_pool : int -> (t -> 'r) -> 'r
+val with_inline_pool : (t -> 'r) -> 'r
+val submit : t -> task['a, 'b] -> 'a -> handle['b]
+val await : t -> handle['b] -> result['b, error]
+val wait_any : t -> list[handle['b]] -> option[int * result['b, error]]
+val map : t -> task['a, 'b] -> list['a] -> list[result['b, error]]
+val map_ok : t -> task['a, 'b] -> list['a] -> result[list['b], error]

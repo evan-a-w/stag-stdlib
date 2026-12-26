@@ -12,6 +12,7 @@ live in [stag-web](https://github.com/evan-a-w/stag-web).
 | [serialization](serialization) | S-expressions, JSON, UTF-8 and binary framing |
 | [rpc](rpc) | Typed endpoints, routing and snapshot subscriptions |
 | [math](math) | Native scalar float math, 64-bit bit intrinsics and deterministic PRNG |
+| [parallel](parallel) | Cross-platform multiprocessing worker pool, binary wire codecs and deriving |
 | [native](native) | POSIX readiness loop, timers, TCP and asynchronous file I/O |
 
 The prelude and Core sources were imported unchanged from

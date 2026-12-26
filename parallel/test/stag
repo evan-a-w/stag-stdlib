@@ -1,0 +1,1 @@
+(test (name parallel_test) (libraries parallel serialization))

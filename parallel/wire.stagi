@@ -1,0 +1,83 @@
+module Writer : sig
+  type t = Transport.buf
+
+  val u8 : t @ local -> int -> unit
+  val u16le : t @ local -> int -> unit
+  val u32le : t @ local -> int -> unit
+  val i64le : t @ local -> int -> unit
+  val uvarint : t @ local -> int -> unit
+  val svarint : t @ local -> int -> unit
+  val bool : t @ local -> bool -> unit
+  val char : t @ local -> char -> unit
+  val raw : t @ local -> string -> unit
+  val string : t @ local -> string -> unit
+end
+
+module Reader : sig
+  type t
+
+  val with_buf : Transport.buf -> (t @ local -> 'a) @ local -> result['a, string]
+  val remaining : t @ local -> int
+  val check_eof : t @ local -> unit
+  val u8 : t @ local -> int
+  val u16le : t @ local -> int
+  val u32le : t @ local -> int
+  val i64le : t @ local -> int
+  val uvarint : t @ local -> int
+  val nat : t @ local -> int
+  val svarint : t @ local -> int
+  val bool : t @ local -> bool
+  val char : t @ local -> char
+  val raw : t @ local -> int -> string
+  val string : t @ local -> string
+end
+
+val corrupt : string -> 'a
+
+module type S = sig
+  type t
+  val write : Writer.t @ local -> t -> unit
+  val read : Reader.t @ local -> t
+end
+
+val write : {W : S} -> Writer.t @ local -> W.t -> unit
+val read : {W : S} -> Reader.t @ local -> W.t
+val write_buf : {W : S} -> Transport.buf -> W.t -> unit
+val read_buf : {W : S} -> Transport.buf -> result[W.t, string]
+val encode : {W : S} -> W.t -> string
+val decode : {W : S} -> string -> result[W.t, string]
+
+val write_codec : Serialization.Codec.t['a] -> Writer.t @ local -> 'a -> unit
+val read_codec : Serialization.Codec.t['a] -> Reader.t @ local -> 'a
+val of_sexp : {C : Core.Sexp.Sexp} -> unit -> (module S with type t = C.t)
+
+val derive : Stag.Type.t['a] -> list[Stag.Toplevel.t]
+val derive_as : string -> Stag.Type.t['a] -> list[Stag.Toplevel.t]
+val derive_decl : Stag.Toplevel.t -> list[Stag.Toplevel.t]
+
+module Deriving : sig
+  val bad_tag : string -> int -> 'a
+end
+
+implicit module Unit_wire : S with type t = unit
+implicit module Bool_wire : S with type t = bool
+implicit module Char_wire : S with type t = char
+implicit module Int_wire : S with type t = int
+implicit module String_wire : S with type t = string
+implicit module I8_wire : S with type t = i8
+implicit module U8_wire : S with type t = u8
+implicit module I16_wire : S with type t = i16
+implicit module U16_wire : S with type t = u16
+implicit module I32_wire : S with type t = i32
+implicit module U32_wire : S with type t = u32
+implicit module I64_wire : S with type t = i64
+implicit module U64_wire : S with type t = u64
+implicit module F32_wire : S with type t = f32
+implicit module F64_wire : S with type t = f64
+implicit module Option_wire {A : S} : S with type t = option[A.t]
+implicit module List_wire {A : S} : S with type t = list[A.t]
+implicit module Array_wire {A : S} : S with type t = array[A.t]
+implicit module Result_wire {A : S} {E : S} : S with type t = result[A.t, E.t]
+implicit module Box_wire {A : S} : S with type t = box[A.t]
+implicit module Pair_wire {A : S} {B : S} : S with type t = A.t * B.t
+implicit module Triple_wire {A : S} {B : S} {C : S} : S with type t = A.t * B.t * C.t
