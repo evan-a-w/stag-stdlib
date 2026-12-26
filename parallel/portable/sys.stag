@@ -1,0 +1,39 @@
+type worker = int
+type buf = int
+type spawn_outcome = Exited of int | Signaled of int | Timed_out
+
+let unsupported (_ : unit) = raise (Failure "Parallel.Sys unavailable on portable target")
+
+let cpu_count (_ : unit) = 1
+let pid (_ : unit) = 0
+let monotonic_ns (_ : unit) = 0
+let worker_id (w : worker) = w
+let env (_ : string) = None
+let write_stderr (_ : string) = Ok ()
+let worker_argv (_ : unit) = Error "OS workers unavailable on this platform"
+
+let buf_create (_ : int) = 0
+let buf_free (_ : buf) = ()
+let buf_clear (_b : buf @ local) = ()
+let buf_len (_b : buf @ local) = 0
+let buf_write_u8 (_b : buf @ local) (_ : int) = unsupported ()
+let buf_write_u16le (_b : buf @ local) (_ : int) = unsupported ()
+let buf_write_u32le (_b : buf @ local) (_ : int) = unsupported ()
+let buf_write_i64le (_b : buf @ local) (_ : int) = unsupported ()
+let buf_write_uvarint (_b : buf @ local) (_ : int) = unsupported ()
+let buf_write_svarint (_b : buf @ local) (_ : int) = unsupported ()
+let buf_write_bytes (_b : buf @ local) (_ : string) = unsupported ()
+let buf_read_u8 (_b : buf @ local) (_ : int) = unsupported ()
+let buf_read_u16le (_b : buf @ local) (_ : int) = unsupported ()
+let buf_read_u32le (_b : buf @ local) (_ : int) = unsupported ()
+let buf_read_i64le (_b : buf @ local) (_ : int) = unsupported ()
+let buf_read_bytes (_b : buf @ local) (_ : int) (_ : int) = unsupported ()
+let buf_to_string (_b : buf @ local) = unsupported ()
+let buf_set_string (_b : buf @ local) (_ : string) = unsupported ()
+
+let spawn_worker (_ : array[string]) (_ : list[string * string]) = Error "OS workers unavailable"
+let worker_send_buf (_ : worker) (_ : buf) = Error "OS workers unavailable"
+let worker_recv_any_buf (_ : buf) (_ : int) (_ : buf) = Error "OS workers unavailable"
+let worker_close (_ : worker) = Error "OS workers unavailable"
+let worker_ipc_read_buf (_ : buf) = Error "OS workers unavailable"
+let worker_ipc_write_buf (_ : buf) = Error "OS workers unavailable"

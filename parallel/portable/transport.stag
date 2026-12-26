@@ -1,0 +1,217 @@
+(* Pure Stag portable transport for Browser and Interpreter: zero Host dependency. *)
+
+module H = Core.Hashtbl
+module L = Core.List
+module S = Core.String
+
+type buf = array[u8]
+
+let buf_create (_cap : int) : buf = [||]
+let buf_free (b : buf) = Array.clear b
+let buf_clear (b : buf @ local) = Array.clear b
+let buf_len (b : buf @ local) = Array.length b
+
+let buf_write_u8 (b : buf @ local) v = Array.push b (U8.of_int v)
+
+let buf_write_u16le (b : buf @ local) v =
+  buf_write_u8 b v;
+  buf_write_u8 b (Unsafe.Int.lsr v 8)
+
+let buf_write_u32le (b : buf @ local) v =
+  buf_write_u8 b v;
+  buf_write_u8 b (Unsafe.Int.lsr v 8);
+  buf_write_u8 b (Unsafe.Int.lsr v 16);
+  buf_write_u8 b (Unsafe.Int.lsr v 24)
+
+let buf_write_i64le (b : buf @ local) v =
+  buf_write_u8 b v;
+  buf_write_u8 b (Unsafe.Int.lsr v 8);
+  buf_write_u8 b (Unsafe.Int.lsr v 16);
+  buf_write_u8 b (Unsafe.Int.lsr v 24);
+  buf_write_u8 b (Unsafe.Int.lsr v 32);
+  buf_write_u8 b (Unsafe.Int.lsr v 40);
+  buf_write_u8 b (Unsafe.Int.lsr v 48);
+  buf_write_u8 b (Unsafe.Int.lsr v 56)
+
+let buf_write_uvarint (b : buf @ local) n =
+  let loop v =
+    match Int.ult v 128 with
+    | true -> buf_write_u8 b v
+    | false ->
+      buf_write_u8 b (Int.bor (Int.band v 127) 128);
+      loop (Unsafe.Int.lsr v 7)
+  in
+  loop n [@nontail]
+
+let buf_write_svarint (b : buf @ local) n =
+  buf_write_uvarint b (Int.bxor (Unsafe.Int.lsl n 1) (Unsafe.Int.asr n 63))
+
+let buf_write_bytes (b : buf @ local) s =
+  let n = S.length s in
+  let loop i =
+    match Int.lt i n with
+    | false -> ()
+    | true ->
+      buf_write_u8 b (Char.code (String.get s i));
+      loop (Int.add i 1)
+  in
+  loop 0 [@nontail]
+
+let buf_read_u8 (b : buf @ local) pos = U8.to_int b.[pos]
+
+let buf_read_u16le (b : buf @ local) pos =
+  Int.bor (buf_read_u8 b pos) (Unsafe.Int.lsl (buf_read_u8 b (Int.add pos 1)) 8)
+
+let buf_read_u32le (b : buf @ local) pos =
+  let b0 = buf_read_u8 b pos in
+  let b1 = buf_read_u8 b (Int.add pos 1) in
+  let b2 = buf_read_u8 b (Int.add pos 2) in
+  let b3 = buf_read_u8 b (Int.add pos 3) in
+  Int.bor
+    (Int.bor b0 (Unsafe.Int.lsl b1 8))
+    (Int.bor (Unsafe.Int.lsl b2 16) (Unsafe.Int.lsl b3 24))
+
+let buf_read_i64le (b : buf @ local) pos =
+  let lo = buf_read_u32le b pos in
+  let hi = buf_read_u32le b (Int.add pos 4) in
+  Int.bor lo (Unsafe.Int.lsl hi 32)
+
+let buf_read_bytes (b : buf @ local) pos len =
+  match Int.le len 0 with
+  | true -> ""
+  | false ->
+    let out = Core.Bytes.create len in
+    let loop i =
+      match Int.lt i len with
+      | false -> Core.Bytes.to_string out
+      | true ->
+        Core.Bytes.set out i (Core.Char.of_code_exn (buf_read_u8 b (Int.add pos i)));
+        loop (Int.add i 1)
+    in
+    loop 0 [@nontail]
+
+let buf_to_string (b : buf @ local) = buf_read_bytes b 0 (Array.length b)
+
+let buf_set_string (b : buf @ local) s =
+  Array.clear b;
+  buf_write_bytes b s
+
+type error =
+  | Worker_exited of int
+  | Worker_signaled of int
+  | Worker_failed of string
+  | Decode_error of string
+
+type job_id = int
+type handler = {run : buf -> buf -> unit}
+
+type raw_pool = {
+  handler : handler;
+  closed : ptr[bool];
+  next_id : ptr[int];
+  buf_pool : array[buf];
+  results : H.t[int, string];
+}
+
+let cpu_count (_ : unit) = 1
+let pid (_ : unit) = 0
+let monotonic_ns (_ : unit) = 0
+let main _table_sig _handler entry = entry ()
+
+let create workers _table_sig (h : handler) =
+  match Int.lt workers 1 with
+  | true -> raise (Invalid_argument "Parallel.Pool.with_pool: workers must be >= 1")
+  | false ->
+    {
+      handler = h;
+      closed = Ptr.make false;
+      next_id = Ptr.make 1;
+      buf_pool = [|buf_create 256; buf_create 256|];
+      results = H.create 16;
+    }
+
+let create_inline (h : handler) = create 1 "" h
+
+let close (pool : raw_pool) =
+  pool.closed.* <- true;
+  H.clear pool.results;
+  Array.clear pool.buf_pool
+
+let acquire_buf (pool : raw_pool) =
+  match Array.pop pool.buf_pool with
+  | Some b -> buf_clear b; b
+  | None -> buf_create 256
+
+let release_buf (pool : raw_pool) (b : buf) =
+  buf_clear b;
+  match pool.closed.*, Int.lt (Array.length pool.buf_pool) 16 with
+  | false, true -> Array.push pool.buf_pool b
+  | _ -> buf_free b
+
+let check_open (pool : raw_pool) op =
+  match pool.closed.* with
+  | true -> raise (Invalid_argument (S.concat "" ["Parallel.Pool."; op; ": pool is closed"]))
+  | false -> ()
+
+let submit_buf (pool : raw_pool) (tx : buf) =
+  check_open pool "submit";
+  let id = pool.next_id.* in
+  pool.next_id.* <- Int.add id 1;
+  let rx = acquire_buf pool in
+  match
+    pool.handler.run tx rx;
+    H.set pool.results id (buf_to_string rx);
+    id
+  with
+  | res -> release_buf pool rx; res
+  | exception e -> release_buf pool rx; raise e
+
+let await_buf (pool : raw_pool) id (rx : buf) =
+  check_open pool "await";
+  match H.find pool.results id with
+  | None -> raise (Invalid_argument "Parallel.Pool.await: unknown or already-awaited handle")
+  | Some frame ->
+    H.remove pool.results id;
+    buf_set_string rx frame;
+    Ok ()
+
+let wait_any_buf (pool : raw_pool) ids (rx : buf) =
+  check_open pool "wait_any";
+  match ids with
+  | [] -> None
+  | Cons *(first, _) ->
+    L.iter
+      (fun id ->
+         match H.mem pool.results id with
+         | true -> ()
+         | false ->
+           raise (Invalid_argument "Parallel.Pool.wait_any: unknown or already-awaited handle"))
+      ids;
+    let frame = H.find_exn pool.results first in
+    H.remove pool.results first;
+    buf_set_string rx frame;
+    Some (0, Ok ())
+
+let map_buf (pool : raw_pool) n (encode_slot @ local) (decode_slot @ local) =
+  check_open pool "map";
+  let tx = acquire_buf pool in
+  let rx = acquire_buf pool in
+  let release (_ : unit) =
+    release_buf pool tx;
+    release_buf pool rx
+  in
+  let loop i =
+    match Int.lt i n with
+    | false -> ()
+    | true ->
+      (region_
+        buf_clear tx;
+        encode_slot i tx;
+        buf_clear rx;
+        pool.handler.run tx rx;
+        decode_slot i (Ok rx));
+      loop (Int.add i 1)
+  in
+  match loop 0 with
+  | () -> release ()
+  | exception e -> release (); raise e

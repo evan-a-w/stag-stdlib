@@ -1,0 +1,271 @@
+module T = Transport
+module W = Wire
+module H = Core.Hashtbl
+module L = Core.List
+module S = Core.String
+
+type error =
+  | Worker_exited of int
+  | Worker_signaled of int
+  | Worker_failed of string
+  | Decode_error of string
+
+let lift_error (e : T.error) : error =
+  match e with
+  | T.Worker_exited c -> Worker_exited c
+  | T.Worker_signaled s -> Worker_signaled s
+  | T.Worker_failed msg -> Worker_failed msg
+  | T.Decode_error msg -> Decode_error msg
+
+type task_handler = {
+  invoke : W.Reader.t @ local -> W.Writer.t @ local -> option[string];
+}
+
+type task['a, 'b] = {
+  id : int;
+  write_req : W.Writer.t @ local -> 'a -> unit;
+  read_rep : W.Reader.t @ local -> 'b;
+}
+
+type t = {
+  id : int;
+  raw : T.raw_pool;
+  closed : ptr[bool];
+}
+
+type pool = t
+
+type handle['b] = {
+  pool_id : int;
+  job_id : T.job_id;
+  read_rep : W.Reader.t @ local -> 'b;
+}
+
+(* Dense task registry: task IDs 0, 1, 2, ... indexed directly in [task_handlers]
+   for O(1) zero-allocation dispatch. [table_hash] fingerprints all registered
+   task names in order so workers verify table consistency once at startup. *)
+let task_name_to_id : H.t[string, int] = H.create 32
+let task_handlers : array[task_handler] = [||]
+let table_hash = Ptr.make 2166136261
+let registry_frozen = Ptr.make false
+let next_pool_id = Ptr.make 1
+
+let mix_hash h byte =
+  Int.band (Int.mul (Int.bxor h byte) 16777619) 4294967295
+
+let update_table_hash name =
+  let n = S.length name in
+  let h0 = Ptr.make (mix_hash table_hash.* n) in
+  let loop i =
+    match Int.lt i n with
+    | false -> ()
+    | true ->
+      h0.* <- mix_hash h0.* (Char.code (String.get name i));
+      loop (Int.add i 1)
+  in
+  loop 0;
+  table_hash.* <- h0.*
+
+let table_signature (_ : unit) =
+  S.concat ":" [Int.to_string (Array.length task_handlers); Int.to_string table_hash.*]
+
+let write_worker_error (tx : T.buf) tag msg =
+  T.buf_clear tx;
+  W.Writer.u8 tx tag;
+  W.Writer.string tx msg
+
+let run_handler_in_buf (rx : T.buf) (tx : T.buf) =
+  match
+    W.Reader.with_buf rx (fun r ->
+      let task_id = W.Reader.u32le r in
+      match Int.lt task_id 0, Int.ge task_id (Array.length task_handlers) with
+      | false, false ->
+        let h = task_handlers.[task_id] in
+        T.buf_clear tx;
+        (match h.invoke r tx with
+         | None -> ()
+         | Some err_msg -> write_worker_error tx 1 err_msg)
+      | _ ->
+        write_worker_error tx 1 (S.append "Unknown parallel task id: " (Int.to_string task_id)))
+  with
+  | Ok () -> ()
+  | Error msg -> write_worker_error tx 2 msg
+
+let transport_handler : T.handler = {run = run_handler_in_buf}
+
+let task {A : W.S} {B : W.S} name (f : A.t -> B.t) : task[A.t, B.t] =
+  (match registry_frozen.* with
+   | true ->
+     raise
+       (Invalid_argument
+          "Parallel.Pool.task: tasks must be registered at top level before Parallel.Pool.main")
+   | false -> ());
+  (match H.mem task_name_to_id name with
+   | true -> raise (Invalid_argument (S.append "Parallel.Pool.task: duplicate task name: " name))
+   | false -> ());
+  let id = Array.length task_handlers in
+  let invoke (r : W.Reader.t @ local) (w : W.Writer.t @ local) =
+    let arg = A.read r in
+    W.Reader.check_eof r;
+    match f arg with
+    | res ->
+      W.Writer.u8 w 0;
+      B.write w res;
+      None
+    | exception Failure msg -> Some (S.append "Failure: " msg)
+    | exception Invalid_argument msg -> Some (S.append "Invalid_argument: " msg)
+    | exception Sys_error msg -> Some (S.append "Sys_error: " msg)
+    | exception Division_by_zero -> Some "Division_by_zero"
+    | exception Coroutine_done -> Some "Coroutine_done"
+    | exception Coroutine_running -> Some "Coroutine_running"
+    | exception _ -> Some "Unhandled exception"
+  in
+  H.set task_name_to_id name id;
+  Array.push task_handlers {invoke = invoke};
+  update_table_hash name;
+  {
+    id = id;
+    write_req = (fun (w : W.Writer.t @ local) x -> A.write w x);
+    read_rep = (fun (r : W.Reader.t @ local) -> B.read r);
+  }
+
+module Internal = struct
+  let fn_task {A : W.S} {B : W.S} loc (f : A.t -> B.t) : task[A.t, B.t] =
+    let seq = Array.length task_handlers in
+    let unique_name = S.concat "" ["fn#"; Int.to_string seq; "@"; loc] in
+    task {A} {B} unique_name f
+end
+
+let fn (q : <'a -> 'b>{}) : Stag.Expr.t =
+  let loc =
+    match Stag.Code.typed q with
+    | Stag.Typed.Expr.Node (_, Stag.Typed.Origin.Source (_, file, _, start, stop), _, _) ->
+      S.concat "" [file; ":"; Int.to_string start; "-"; Int.to_string stop]
+    | Stag.Typed.Expr.Sealed ->
+      raise (Invalid_argument "Parallel.Pool.fn: cannot derive task ID from sealed code")
+  in
+  Stag.Expr.apply
+    (Stag.Expr.var ".Parallel.Pool.Internal.fn_task")
+    [Stag.Expr.string loc; Stag.Code.erase q]
+
+let main entry =
+  registry_frozen.* <- true;
+  T.main (table_signature ()) transport_handler entry
+
+let cpu_count (_ : unit) = T.cpu_count ()
+let pid (_ : unit) = T.pid ()
+let monotonic_ns (_ : unit) = T.monotonic_ns ()
+
+let check_open (p : t) op =
+  match p.closed.* with
+  | true -> raise (Invalid_argument (S.concat "" ["Parallel.Pool."; op; ": pool is closed"]))
+  | false -> ()
+
+let check_handle (p : t) (h : handle['b]) op =
+  match Int.equal p.id h.pool_id with
+  | true -> ()
+  | false ->
+    raise (Invalid_argument (S.concat "" ["Parallel.Pool."; op; ": handle belongs to a different pool"]))
+
+let with_raw_pool raw f =
+  let id = next_pool_id.* in
+  next_pool_id.* <- Int.add id 1;
+  let p = {id = id; raw = raw; closed = Ptr.make false} in
+  let cleanup (_ : unit) =
+    p.closed.* <- true;
+    T.close raw
+  in
+  match f p with
+  | exception e -> cleanup (); raise e
+  | result -> cleanup (); result
+
+let with_pool workers f =
+  with_raw_pool (T.create workers (table_signature ()) transport_handler) f
+
+let with_inline_pool f =
+  with_raw_pool (T.create_inline transport_handler) f
+
+let decode_reply_buf (rx : T.buf) (read_rep @ local) : result['b, error] =
+  match
+    W.Reader.with_buf rx (fun r ->
+      match W.Reader.u8 r with
+      | 0 -> Ok (read_rep r)
+      | 1 -> Error (Worker_failed (W.Reader.string r))
+      | 2 -> Error (Decode_error (W.Reader.string r))
+      | _ -> W.corrupt "invalid worker reply tag")
+  with
+  | Ok res -> res
+  | Error msg -> Error (Decode_error msg)
+
+let submit (p : t) (t_ : task['a, 'b]) (arg : 'a) : handle['b] =
+  check_open p "submit";
+  let tx = T.acquire_buf p.raw in
+  match
+    W.Writer.u32le tx t_.id;
+    t_.write_req tx arg;
+    T.submit_buf p.raw tx
+  with
+  | job_id ->
+    T.release_buf p.raw tx;
+    {pool_id = p.id; job_id = job_id; read_rep = t_.read_rep}
+  | exception e ->
+    T.release_buf p.raw tx;
+    raise e
+
+let await (p : t) (h : handle['b]) : result['b, error] =
+  check_open p "await";
+  check_handle p h "await";
+  let rx = T.acquire_buf p.raw in
+  match
+    match T.await_buf p.raw h.job_id rx with
+    | Error e -> Error (lift_error e)
+    | Ok () -> decode_reply_buf rx h.read_rep
+  with
+  | res -> T.release_buf p.raw rx; res
+  | exception e -> T.release_buf p.raw rx; raise e
+
+let wait_any (p : t) (handles : list[handle['b]]) : option[int * result['b, error]] =
+  check_open p "wait_any";
+  L.iter (fun h -> check_handle p h "wait_any") handles;
+  let ids = L.map (fun (h : handle['b]) -> h.job_id) handles in
+  let rx = T.acquire_buf p.raw in
+  match
+    match T.wait_any_buf p.raw ids rx with
+    | None -> None
+    | Some (idx, Error e) -> Some (idx, Error (lift_error e))
+    | Some (idx, Ok ()) ->
+      let h = L.nth_exn handles idx in
+      Some (idx, decode_reply_buf rx h.read_rep)
+  with
+  | res -> T.release_buf p.raw rx; res
+  | exception e -> T.release_buf p.raw rx; raise e
+
+let map (p : t) (t_ : task['a, 'b]) (items : list['a]) : list[result['b, error]] =
+  check_open p "map";
+  match items with
+  | [] -> []
+  | _ ->
+    let arr = Array.of_list items in
+    let n = Array.length arr in
+    let results = Array.make n (Error (Worker_failed "uninitialized")) in
+    let encode_slot i (tx : T.buf) =
+      W.Writer.u32le tx t_.id;
+      t_.write_req tx arr.[i] [@nontail]
+    in
+    let decode_slot i (outcome : result[T.buf, T.error]) =
+      match outcome with
+      | Error e -> results.[i] <- Error (lift_error e)
+      | Ok rx -> results.[i] <- decode_reply_buf rx t_.read_rep
+    in
+    T.map_buf p.raw n encode_slot decode_slot;
+    Array.to_list results
+
+let map_ok (p : t) (t_ : task['a, 'b]) (items : list['a]) : result[list['b], error] =
+  let results = map p t_ items in
+  let loop rest acc =
+    match rest with
+    | [] -> Ok (L.rev acc)
+    | Cons *(Ok v, tail) -> loop tail (Cons (Box.make (v, acc)))
+    | Cons *(Error e, _) -> Error e
+  in
+  loop results []

@@ -1,0 +1,549 @@
+(* Compile-time binary Wire deriver for [Parallel.Wire.derive], matching
+   [Core.Sexp_derive]'s modular-implicit pattern and supporting [@ local]
+   stack/region-allocated [Writer.t] and [Reader.t] cursors. *)
+
+module L = Core.List
+module S = Core.String
+
+module Context = struct
+  type t = {name : string; type_params : list[string]}
+end
+
+module Case = struct
+  type t = {
+    args : list[Stag.Type_expr.t];
+    construct : list[Stag.Expr.t] -> Stag.Expr.t;
+    pattern : list[Stag.Pattern.t] -> Stag.Pattern.t;
+  }
+end
+
+let derive_failure msg = Failure (S.append "Parallel.Wire.derive: " msg)
+
+let var name = Stag.Expr.var name
+let pvar name = Stag.Pattern.Var name
+let apply f args = Stag.Expr.apply f args
+let snd p = match p with _, y -> y
+
+let vars prefix n =
+  L.init n (fun i -> S.append prefix (Int.to_string i))
+
+let seq_all exprs =
+  match exprs with
+  | [] -> Stag.Expr.Lit Stag.Lit.Unit
+  | Cons *(first, rest) ->
+    L.fold_left (fun acc next -> Stag.Expr.Seq (Ptr.make (acc, next))) first rest
+
+let param_mod_name a = S.append "Stag_wire_param_" a
+let wire_sig = Stag.Module_type.Path ".Parallel.Wire.S"
+let write_var = var ".Parallel.Wire.write"
+let read_var = var ".Parallel.Wire.read"
+let write_u32le_var = var ".Parallel.Wire.Writer.u32le"
+let read_u32le_var = var ".Parallel.Wire.Reader.u32le"
+let bad_tag_var = var ".Parallel.Wire.Deriving.bad_tag"
+
+let local_mode = Stag.Mode_expr.Atoms [Stag.Mode_expr.Atom.Local]
+let writer_ty = Stag.Type_expr.Con (Stag.Path.Name ".Parallel.Wire.Writer.t", [])
+let reader_ty = Stag.Type_expr.Con (Stag.Path.Name ".Parallel.Wire.Reader.t", [])
+let writer_annot : Stag.Annot.t = {`ty = Some writer_ty; `mode = Some local_mode}
+let reader_annot : Stag.Annot.t = {`ty = Some reader_ty; `mode = Some local_mode}
+let unit_ty = Stag.Type.expr (type unit)
+
+let wire_sig_with ty =
+  Stag.Module_type.With
+    (Ptr.make
+       (wire_sig,
+        Stag.Module_type.Constraint.With_type
+          ([], {`name = "t"; `params = []; `kind = Stag.Type_decl.Kind.Alias ty})))
+
+let param_mod_ty a =
+  Stag.Type_expr.Con (Stag.Path.Name (S.append (param_mod_name a) ".t"), [])
+
+let implicit_param a = (param_mod_name a, wire_sig)
+
+let is_prelude_type path ty =
+  let matches_last name =
+    match L.rev path with
+    | Cons *(last, _) -> S.equal name last
+    | [] -> false
+  in
+  match ty with
+  | Stag.Type_expr.Con (Stag.Path.Ref r, []) ->
+    (match matches_last (Stag.Type_ref.name r) with
+     | false -> false
+     | true ->
+       match Stag.Type_ref.path r with
+       | Stag.Type_ref.Path.Prelude p -> L.equal S.equal p path
+       | Stag.Type_ref.Path.Program _ -> false)
+  | _ -> false
+
+let unmoded ty =
+  match ty with
+  | Stag.Type_expr.Modality *(inner, _) -> unmoded inner
+  | _ -> ty
+
+let subst_ty env ty =
+  let subst_row r =
+    match r with
+    | Stag.Type_expr.Row.Empty -> Stag.Type_expr.Row.Empty
+    | Stag.Type_expr.Row.Var v -> Stag.Type_expr.Row.Var v
+    | Stag.Type_expr.Row.Absent *(l, rest) ->
+      Stag.Type_expr.Row.Absent (Ptr.make (l, subst_row rest))
+    | Stag.Type_expr.Row.Extend *(l, t, rest) ->
+      Stag.Type_expr.Row.Extend (Ptr.make (l, subst_ty env t, subst_row rest))
+  in
+  let subst_arg a =
+    match a with
+    | Stag.Type_expr.Arg.Ty t -> Stag.Type_expr.Arg.Ty (subst_ty env t)
+    | Stag.Type_expr.Arg.Row r -> Stag.Type_expr.Arg.Row (subst_row r)
+    | Stag.Type_expr.Arg.Mode m -> Stag.Type_expr.Arg.Mode m
+  in
+  let lookup a pairs =
+    match pairs with
+    | [] -> ty
+    | Cons *((k, v), rest) ->
+      match S.equal a k with
+      | true -> v
+      | false -> lookup a rest
+  in
+  match ty with
+  | Stag.Type_expr.Var a -> lookup a env
+  | Stag.Type_expr.Con (p, args) -> Stag.Type_expr.Con (p, L.map subst_arg args)
+  | Stag.Type_expr.Tuple ts -> Stag.Type_expr.Tuple (L.map (subst_ty env) ts)
+  | Stag.Type_expr.Variant r -> Stag.Type_expr.Variant (subst_row r)
+  | Stag.Type_expr.Modality *(t, _) -> subst_ty env t
+  | _ -> ty
+
+let subst_params tparams ty =
+  subst_ty (L.map (fun a -> (a, param_mod_ty a)) tparams) ty
+
+let validate_ty ty =
+  let check_row r =
+    match r with
+    | Stag.Type_expr.Row.Empty -> ()
+    | Stag.Type_expr.Row.Var _ ->
+      raise (derive_failure "open polymorphic variants are not supported")
+    | Stag.Type_expr.Row.Absent *(_, rest) -> check_row rest
+    | Stag.Type_expr.Row.Extend *(_, t, rest) ->
+      validate_ty t;
+      check_row rest
+  in
+  let check_arg a =
+    match a with
+    | Stag.Type_expr.Arg.Ty t -> validate_ty t
+    | Stag.Type_expr.Arg.Row _ ->
+      raise (derive_failure "row arguments are not supported")
+    | Stag.Type_expr.Arg.Mode _ ->
+      raise (derive_failure "mode arguments are not supported")
+  in
+  match ty with
+  | Stag.Type_expr.Var _ -> ()
+  | Stag.Type_expr.Con (Stag.Path.Ref _, args) -> L.iter check_arg args
+  | Stag.Type_expr.Con (Stag.Path.Name path, _) ->
+    raise (derive_failure (S.append "unresolved type " path))
+  | Stag.Type_expr.Tuple ts -> L.iter validate_ty ts
+  | Stag.Type_expr.Variant r -> check_row r
+  | Stag.Type_expr.Modality *(t, _) -> validate_ty t
+  | Stag.Type_expr.Arrow *(_, _)
+  | Stag.Type_expr.Curried_arrow *(_, _, _)
+  | Stag.Type_expr.Implicit_arrow *(_, _, _) ->
+    raise (derive_failure "functions have no Wire conversion")
+  | Stag.Type_expr.Code *(_) ->
+    raise (derive_failure "code has no Wire conversion")
+  | Stag.Type_expr.Record _ ->
+    raise (derive_failure "polymorphic records are not supported")
+  | _ ->
+    raise (derive_failure "unsupported type")
+
+let fallback = {`name = "implicit.fallback"; `payload = None}
+
+let structural ty =
+  match ty with
+  | Stag.Type_expr.Variant _ | Stag.Type_expr.Tuple _ -> true
+  | _ -> false
+
+let type_ref_path_equal a b =
+  match a, b with
+  | Stag.Type_ref.Path.Program p1, Stag.Type_ref.Path.Program p2 ->
+    L.equal S.equal p1 p2
+  | Stag.Type_ref.Path.Prelude p1, Stag.Type_ref.Path.Prelude p2 ->
+    L.equal S.equal p1 p2
+  | _ -> false
+
+let ref_in_ty target ty =
+  let in_row r =
+    match r with
+    | Stag.Type_expr.Row.Empty | Stag.Type_expr.Row.Var _ -> false
+    | Stag.Type_expr.Row.Absent *(_, rest) -> in_row rest
+    | Stag.Type_expr.Row.Extend *(_, t, rest) ->
+      match ref_in_ty target t with
+      | true -> true
+      | false -> in_row rest
+  in
+  let in_arg a =
+    match a with
+    | Stag.Type_expr.Arg.Ty t -> ref_in_ty target t
+    | Stag.Type_expr.Arg.Row _ | Stag.Type_expr.Arg.Mode _ -> false
+  in
+  match ty with
+  | Stag.Type_expr.Con (Stag.Path.Ref r, args) ->
+    let same =
+      match Stag.Type.decl r with
+      | None -> false
+      | Some _ -> type_ref_path_equal (Stag.Type_ref.path r) target
+    in
+    (match same with
+     | true -> true
+     | false -> L.exists in_arg args)
+  | Stag.Type_expr.Con (_, args) -> L.exists in_arg args
+  | Stag.Type_expr.Tuple ts -> L.exists (ref_in_ty target) ts
+  | Stag.Type_expr.Variant r -> in_row r
+  | Stag.Type_expr.Modality *(t, _) -> ref_in_ty target t
+  | _ -> false
+
+let zip_ty_params params args =
+  match params, args with
+  | [], [] -> Some []
+  | Cons *(Stag.Type_decl.Param.Ty a, ps), Cons *(Stag.Type_expr.Arg.Ty t, ts) ->
+    (match zip_ty_params ps ts with
+     | Some rest -> Some (Cons (Box.make ((a, t), rest)))
+     | None -> None)
+  | _ -> None
+
+let expand_transparent_alias seen r args =
+  match Stag.Type.decl r with
+  | None -> None
+  | Some decl ->
+    match decl.kind with
+    | Stag.Type.Kind.Alias rhs ->
+      let path = Stag.Type_ref.path r in
+      (match L.mem type_ref_path_equal path seen with
+       | true -> None
+       | false ->
+         let nonrec rhs = unmoded rhs in
+         match ref_in_ty path rhs with
+         | true -> None
+         | false ->
+           match zip_ty_params decl.params args with
+           | None -> None
+           | Some env ->
+             let next_seen = Cons (Box.make (path, seen)) in
+             Some (next_seen, unmoded (subst_ty env rhs)))
+    | _ -> None
+
+let collect_anon_tys seen ty =
+  let from_row r =
+    match r with
+    | Stag.Type_expr.Row.Empty | Stag.Type_expr.Row.Var _ -> []
+    | Stag.Type_expr.Row.Absent *(_, rest) -> from_row rest
+    | Stag.Type_expr.Row.Extend *(_, t, rest) ->
+      L.append (collect_anon_tys seen t) (from_row rest)
+  in
+  let from_arg a =
+    match a with
+    | Stag.Type_expr.Arg.Ty t -> collect_anon_tys seen t
+    | Stag.Type_expr.Arg.Row _ | Stag.Type_expr.Arg.Mode _ -> []
+  in
+  let inner =
+    match ty with
+    | Stag.Type_expr.Con (Stag.Path.Ref r, args) ->
+      let from_args = L.concat (L.map from_arg args) in
+      (match expand_transparent_alias seen r args with
+       | Some (next_seen, expanded) ->
+         L.append from_args (collect_anon_tys next_seen expanded)
+       | None -> from_args)
+    | Stag.Type_expr.Con (_, args) -> L.concat (L.map from_arg args)
+    | Stag.Type_expr.Tuple ts -> L.concat (L.map (collect_anon_tys seen) ts)
+    | Stag.Type_expr.Variant r -> from_row r
+    | Stag.Type_expr.Modality *(t, _) -> collect_anon_tys seen t
+    | _ -> []
+  in
+  match structural ty with
+  | true -> L.append inner [ty]
+  | false -> inner
+
+let nominal_case c =
+  match c with
+  | r, args ->
+    {
+      Case.args = args;
+      construct = fun es -> Stag.Expr.Construct (Stag.Path.Ref r, es);
+      pattern = fun ps -> Stag.Pattern.Construct (Stag.Path.Ref r, ps);
+    }
+
+let poly_cases row =
+  match row with
+  | Stag.Type_expr.Row.Empty -> []
+  | Stag.Type_expr.Row.Var _ ->
+    raise (derive_failure "open polymorphic variants are not supported")
+  | Stag.Type_expr.Row.Absent *(_, rest) -> poly_cases rest
+  | Stag.Type_expr.Row.Extend *(tag, ty, rest) ->
+    let args =
+      match is_prelude_type ["unit"] ty with
+      | true -> []
+      | false -> [ty]
+    in
+    let case = {
+      Case.args = args;
+      construct = fun es -> Stag.Expr.Poly_variant (Ptr.make (tag, L.hd es));
+      pattern = fun ps -> Stag.Pattern.Poly_variant (Ptr.make (tag, L.hd ps));
+    } in
+    Cons (Box.make (case, poly_cases rest))
+
+let write_item expr = apply write_var [var "__stag_wire_w"; expr]
+let read_item (_ : unit) = apply read_var [var "__stag_wire_r"]
+
+let bind_reads names body =
+  L.fold_right
+    (fun name acc ->
+       Stag.Expr.Let_nonrec (Ptr.make (name, [], [], Stag.Annot.none, read_item (), acc)))
+    names
+    body
+
+let wire_struct_items target_ty write_body read_body =
+  let t_ty = Stag.Type_expr.con "t" [] in
+  [
+    Stag.Toplevel.Type_nonrec
+      {`name = "t"; `params = []; `kind = Stag.Type_decl.Kind.Alias target_ty};
+    Stag.Toplevel.Let
+      ("write",
+       [],
+       [("__stag_wire_w", writer_annot); ("__stag_wire_v", Stag.Annot.ty t_ty)],
+       Stag.Annot.ty unit_ty,
+       write_body);
+    Stag.Toplevel.Let
+      ("read",
+       [],
+       [("__stag_wire_r", reader_annot)],
+       Stag.Annot.ty t_ty,
+       read_body);
+  ]
+
+let variant_write cases =
+  let arm idx (case : Case.t) =
+    let binds = vars "__stag_wire_f" (L.length case.args) in
+    let tag_stmt = apply write_u32le_var [var "__stag_wire_w"; Stag.Expr.int idx] in
+    let stmts = Cons (Box.make (tag_stmt, L.map (fun b -> write_item (var b)) binds)) in
+    (case.pattern (L.map pvar binds), seq_all stmts)
+  in
+  Stag.Expr.match_ (var "__stag_wire_v") (L.mapi arm cases)
+
+let variant_read (ctx : Context.t) cases =
+  let arm idx (case : Case.t) =
+    let binds = vars "__stag_wire_f" (L.length case.args) in
+    let body = bind_reads binds (case.construct (L.map var binds)) in
+    (Stag.Pattern.Lit (Stag.Lit.Int idx), body)
+  in
+  let otherwise =
+    (pvar "__stag_wire_tag", apply bad_tag_var [Stag.Expr.string ctx.name; var "__stag_wire_tag"])
+  in
+  Stag.Expr.match_
+    (apply read_u32le_var [var "__stag_wire_r"])
+    (L.append (L.mapi arm cases) [otherwise])
+
+let record_write fields =
+  let write_field f =
+    match f with
+    | r, _ -> write_item (Stag.Expr.Field (Ptr.make (var "__stag_wire_v", Stag.Path.Ref r)))
+  in
+  seq_all (L.map write_field fields)
+
+let record_read fields =
+  let binds = vars "__stag_wire_f" (L.length fields) in
+  let build_field f b = match f with r, _ -> (Stag.Path.Ref r, var b) in
+  let rec_expr = Stag.Expr.Record (L.map2_exn build_field fields binds) in
+  bind_reads binds rec_expr
+
+let structural_bodies (ctx : Context.t) ty =
+  match ty with
+  | Stag.Type_expr.Tuple tys ->
+    let names = vars "__stag_wire_f" (L.length tys) in
+    let write_body =
+      Stag.Expr.match_
+        (var "__stag_wire_v")
+        [(Stag.Pattern.Tuple (L.map pvar names),
+          seq_all (L.map (fun n -> write_item (var n)) names))]
+    in
+    let read_body =
+      bind_reads names (Stag.Expr.Tuple (L.map var names))
+    in
+    (write_body, read_body)
+  | Stag.Type_expr.Variant row ->
+    let cases = poly_cases row in
+    (variant_write cases, variant_read ctx cases)
+  | _ -> raise (derive_failure "expected a structural type")
+
+let wrap_anon_implicits (ctx : Context.t) tys body =
+  L.iter validate_ty tys;
+  let anons = L.concat (L.map (collect_anon_tys []) tys) in
+  let step idx anon_ty acc =
+    let concrete = subst_params ctx.type_params anon_ty in
+    let mod_name = S.append "Stag_wire_anon_" (Int.to_string idx) in
+    match structural_bodies ctx anon_ty with
+    | write_body, read_body ->
+      let items = wire_struct_items concrete write_body read_body in
+      let binding =
+        Stag.Expr.Let_module
+          (Ptr.make
+             {
+               `name = mod_name;
+               `mty = Some (wire_sig_with concrete);
+               `mod_expr = Stag.Module_expr.Struct items;
+               `body = acc;
+               `implicit_ = true;
+             })
+      in
+      Stag.Expr.Attributed (Ptr.make (binding, fallback))
+  in
+  let loop idx rest =
+    match rest with
+    | [] -> body
+    | Cons *(anon_ty, tail) -> step idx anon_ty (loop (Int.add idx 1) tail)
+  in
+  loop 0 anons
+
+let declared ty =
+  let r =
+    match Stag.Type.expr ty with
+    | Stag.Type_expr.Con (Stag.Path.Ref r, _) -> r
+    | _ ->
+      raise (derive_failure "a declared type is needed, as in [derive (type t)]")
+  in
+  let type_name = Stag.Type_ref.name r in
+  let decl =
+    match Stag.Type.decl r with
+    | Some d -> d
+    | None -> raise (derive_failure (S.append type_name " is abstract"))
+  in
+  let path_parts =
+    match Stag.Type_ref.path r with
+    | Stag.Type_ref.Path.Program parts -> parts
+    | Stag.Type_ref.Path.Prelude _ ->
+      raise (derive_failure (S.append type_name " is the prelude's"))
+  in
+  (r, type_name, path_parts, decl)
+
+(* Injective component encoding: double every '_' inside each path component
+   and join with '_1_'. Because escaped components only contain even-length
+   runs of '_', the single-'_' separator '_1_' can never collide across
+   e.g. [A_B.t] vs [A.B.t]. *)
+let escape_component s =
+  let n = S.length s in
+  let loop i acc =
+    match Int.lt i n with
+    | false -> S.concat "" (L.rev acc)
+    | true ->
+      let c = String.get s i in
+      let piece =
+        match Char.equal c '_' with
+        | true -> "__"
+        | false -> String.sub s i 1
+      in
+      loop (Int.add i 1) (Cons (Box.make (piece, acc)))
+  in
+  loop 0 []
+
+let default_module_name path_parts type_name =
+  match path_parts with
+  | [] -> S.append "Wire_" (escape_component type_name)
+  | _ -> S.append "Wire_" (S.concat "_1_" (L.map escape_component path_parts))
+
+let type_param_names (decl : Stag.Type.Decl.t) =
+  let param p =
+    match p with
+    | Stag.Type_decl.Param.Ty a | Stag.Type_decl.Param.Unsized_ty a -> a
+    | Stag.Type_decl.Param.Row _ ->
+      raise (derive_failure "row parameters are not supported")
+    | Stag.Type_decl.Param.Mode _ ->
+      raise (derive_failure "mode parameters are not supported")
+  in
+  L.map param decl.params
+
+let derive_named name_opt ty =
+  match declared ty with
+  | r, type_name, path_parts, decl ->
+    let tparams = type_param_names decl in
+    let im_params = L.map implicit_param tparams in
+    let target_ty =
+      Stag.Type_expr.Con
+        (Stag.Path.Ref r,
+         L.map (fun a -> Stag.Type_expr.Arg.Ty (param_mod_ty a)) tparams)
+    in
+    let im_name =
+      match name_opt with
+      | Some explicit -> explicit
+      | None -> default_module_name path_parts type_name
+    in
+    let ctx = {Context.name = type_name; type_params = tparams} in
+    let emit_implicit write_body read_body =
+      let items = wire_struct_items target_ty write_body read_body in
+      [
+        Stag.Toplevel.Implicit_module
+          {
+            `name = im_name;
+            `type_params = [];
+            `implicit_params = im_params;
+            `mty = Some (wire_sig_with target_ty);
+            `rhs = Stag.Implicit_module_rhs.Implicit_struct items;
+          };
+      ]
+    in
+    match decl.kind with
+    | Stag.Type.Kind.Variant [] ->
+      raise (derive_failure "empty variants are not supported")
+    | Stag.Type.Kind.Variant cs ->
+      let unmoded_args c = match c with cr, args -> (cr, L.map unmoded args) in
+      let cases = L.map nominal_case (L.map unmoded_args cs) in
+      let field_tys = L.concat (L.map snd cs) in
+      let wrap = wrap_anon_implicits ctx field_tys in
+      emit_implicit (wrap (variant_write cases)) (wrap (variant_read ctx cases))
+    | Stag.Type.Kind.Record declared_fields ->
+      let fields =
+        L.map (fun f -> match f with fr, fty -> (fr, unmoded fty)) declared_fields
+      in
+      let wrap = wrap_anon_implicits ctx (L.map snd fields) in
+      emit_implicit (wrap (record_write fields)) (wrap (record_read fields))
+    | Stag.Type.Kind.Alias rhs ->
+      let nonrec rhs = unmoded rhs in
+      validate_ty rhs;
+      (match structural rhs with
+       | false -> []
+       | true ->
+         let children =
+           match rhs with
+           | Stag.Type_expr.Tuple ts -> ts
+           | Stag.Type_expr.Variant row ->
+             L.concat (L.map (fun (c : Case.t) -> c.args) (poly_cases row))
+           | _ -> []
+         in
+         let wrap = wrap_anon_implicits ctx children in
+         match structural_bodies ctx rhs with
+         | write_body, read_body ->
+           emit_implicit (wrap write_body) (wrap read_body))
+
+let derive ty = derive_named None ty
+
+let derive_as name ty = derive_named (Some name) ty
+
+let derive_decl (decl : Stag.Toplevel.t) : list[Stag.Toplevel.t] =
+  match decl with
+  | Stag.Toplevel.Type d | Stag.Toplevel.Type_nonrec d ->
+    let args =
+      L.map
+        (fun p ->
+           match p with
+           | Stag.Type_decl.Param.Ty name | Stag.Type_decl.Param.Unsized_ty name ->
+             Stag.Type_expr.Arg.Ty (Stag.Type_expr.Var name)
+           | Stag.Type_decl.Param.Row name ->
+             Stag.Type_expr.Arg.Row (Stag.Type_expr.Row.Var name)
+           | Stag.Type_decl.Param.Mode name ->
+             let v = Stag.Mode_expr.Var_name.Named name in
+             Stag.Type_expr.Arg.Mode (Stag.Mode_expr.Var v))
+        d.`params
+    in
+    let ty_expr = Stag.Type_expr.Con (Stag.Path.Name d.`name, args) in
+    let call =
+      Stag.Expr.App
+        (Ptr.make (Stag.Expr.var ".Parallel.Wire.derive", Stag.Expr.Type ty_expr))
+    in
+    [decl; Stag.Toplevel.Include call]
+  | _ -> [decl]

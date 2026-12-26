@@ -1,0 +1,427 @@
+module W = Parallel.Wire
+module P = Parallel.Pool
+module L = Core.List
+module S = Core.String
+
+(* ---- Derived Wire types: record, variant, parameterised, recursive, aliases ---- *)
+
+type point = {x : int; y : int; label : string}
+include .~(W.derive (type point))
+
+type shape =
+  | Empty
+  | Circle of int
+  | Rect of int * int
+  | Named of point * list[int]
+include .~(W.derive (type shape))
+
+type labelled['a] = {tag : string; value : 'a}
+include .~(W.derive (type labelled['a]))
+
+type tree = Leaf of int | Node of box[tree * tree]
+include .~(W.derive (type tree))
+
+type%apply.Parallel.Wire.derive_decl
+  my_pair_rec = {left : i32; right : f64}
+
+type user_id = int
+include .~(W.derive (type user_id))
+
+type quad = int * string * bool * char
+include .~(W.derive (type quad))
+
+(* Regression [LOW/DESIGN]: Wire.derive hygiene when user fields match w/r/v/tag/v0. *)
+type shadowed_fields = {w : int; r : string; v : bool; tag : int; v0 : int}
+include .~(W.derive (type shadowed_fields))
+
+(* Regression [HIGH #4]: Reentrant Wire.encode / Wire.decode inside a custom codec. *)
+type nested_blob = Nested of int * string
+
+implicit module Nested_blob_wire : W.S with type t = nested_blob = struct
+  type t = nested_blob
+  let write (w : W.Writer.t @ local) (x : t) =
+    match x with
+    | Nested (n, s) ->
+      let inner = W.encode (n, s) in
+      W.Writer.string w inner
+  let read (r : W.Reader.t @ local) : t =
+    let inner = W.Reader.string r in
+    match W.decode inner with
+    | Ok (n, s) -> Nested (n, s)
+    | Error msg -> W.corrupt msg
+end
+
+type outer_reentrant = {before : string; inner : nested_blob; after : int}
+include .~(W.derive (type outer_reentrant))
+
+(* Regression [LOW #7]: deriving two qualified types A.t and B.t in the same scope
+   never collides, plus explicit derive_as naming. *)
+module Qual_a = struct
+  type t = {qa : int}
+end
+
+module Qual_b = struct
+  type t = {qb : string}
+end
+
+module Qual_c = struct
+  type t = {qc : bool}
+end
+
+include .~(W.derive (type Qual_a.t))
+include .~(W.derive (type Qual_b.t))
+include .~(W.derive_as "Wire_custom_qual_c" (type Qual_c.t))
+
+(* Regression [LOW #1]: unambiguous injective path encoding prevents [Path_A.B.t]
+   vs [Path_A_B.t] module name collisions in the same scope. *)
+module Path_A = struct
+  module B = struct
+    type t = {ab_nested : int}
+  end
+end
+
+module Path_A_B = struct
+  type t = {ab_flat : string}
+end
+
+include .~(W.derive (type Path_A.B.t))
+include .~(W.derive (type Path_A_B.t))
+
+let roundtrip {T : W.S} (v : T.t) : T.t =
+  match W.decode {T} (W.encode {T} v) with
+  | Ok decoded -> decoded
+  | Error msg -> raise (Failure (S.append "roundtrip decode failed: " msg))
+
+let%expect_test "built-in Wire implicits round-trip" =
+  let _ : unit = roundtrip () in
+  let b1 = roundtrip true in
+  let b2 = roundtrip false in
+  let c = roundtrip 'Z' in
+  let ints = roundtrip [0; 1; -1; 42; -9223372036854775808; 9223372036854775807] in
+  let s = roundtrip "hello\000world" in
+  let n_i8 = roundtrip (-128i8) in
+  let n_u8 = roundtrip 255u8 in
+  let n_i16 = roundtrip (-32768i16) in
+  let n_u16 = roundtrip 65535u16 in
+  let n_i32 = roundtrip (-2147483648i32) in
+  let n_u32 = roundtrip 4294967295u32 in
+  let n_i64 = roundtrip (-9223372036854775808i64) in
+  let n_u64 = roundtrip 18446744073709551615u64 in
+  let n_f32 = roundtrip 3.5f32 in
+  let n_f64 = roundtrip (-12.25) in
+  let units = roundtrip [(); (); ()] in
+  let arr = roundtrip [|10; 20; 30|] in
+  let opt = roundtrip (Some "ok") in
+  let res : result[int, string] = roundtrip (Error "nope") in
+  let bx = roundtrip (Box.make 99) in
+  let pr = roundtrip (7, "seven") in
+  let tr = roundtrip (1, true, 'a') in
+  print_endline (S.concat " " [
+    Core.Bool.to_string b1;
+    Core.Bool.to_string b2;
+    Char.to_string c;
+    Int.to_string (L.length ints);
+    Int.to_string (L.nth_exn ints 4);
+    Int.to_string (L.nth_exn ints 5);
+    Int.to_string (S.length s);
+    I8.to_string n_i8;
+    U8.to_string n_u8;
+    I16.to_string n_i16;
+    U16.to_string n_u16;
+    I32.to_string n_i32;
+    U32.to_string n_u32;
+    I64.to_string n_i64;
+    U64.to_string n_u64;
+    U32.to_string (F32.to_bits n_f32);
+    U64.to_string (F64.to_bits n_f64);
+    Int.to_string (L.length units);
+    Int.to_string arr.[2];
+    (match opt with Some x -> x | None -> "none");
+    (match res with Ok _ -> "ok" | Error e -> e);
+    Int.to_string bx.*;
+    (match pr with a, b -> S.append (Int.to_string a) b);
+    (match tr with a, _, ch -> S.append (Int.to_string a) (Char.to_string ch));
+  ]);
+  [%expect {| true false Z 6 -9223372036854775808 9223372036854775807 11 -128 255 -32768 65535 -2147483648 4294967295 -9223372036854775808 18446744073709551615 1080033280 13846457791838945280 3 30 ok nope 99 7seven 1a |}]
+
+let%expect_test "Wire.derive records, variants, parameterised, recursive, aliases and bad tags" =
+  let p = roundtrip {x = 3; y = -4; label = "pt"} in
+  print_endline (S.concat ":" [Int.to_string p.x; Int.to_string p.y; p.label]);
+  let s0 = roundtrip Empty in
+  let s1 = roundtrip (Circle 5) in
+  let s2 = roundtrip (Rect (3, 4)) in
+  let s3 = roundtrip (Named (p, [1; 2; 3])) in
+  let show_shape sh =
+    match sh with
+    | Empty -> "Empty"
+    | Circle r -> S.append "Circle:" (Int.to_string r)
+    | Rect (w, h) -> S.concat ":" ["Rect"; Int.to_string w; Int.to_string h]
+    | Named (pt, xs) -> S.concat ":" ["Named"; pt.label; Int.to_string (L.length xs)]
+  in
+  print_endline (S.concat " " (L.map show_shape [s0; s1; s2; s3]));
+  let lab = roundtrip {tag = "k"; value = Some 42} in
+  print_endline (S.concat ":" [lab.tag; match lab.value with Some n -> Int.to_string n | None -> "-"]);
+  let t = Node (Box.make (Leaf 1, Node (Box.make (Leaf 2, Leaf 3)))) in
+  let sum_tree tr =
+    match tr with
+    | Leaf n -> n
+    | Node *(a, b) -> Int.add (sum_tree a) (sum_tree b)
+  in
+  print_endline (Int.to_string (sum_tree (roundtrip t)));
+  let rec2 = roundtrip {left = 12i32; right = 2.5} in
+  print_endline (S.concat ":" [I32.to_string rec2.left; U64.to_string (F64.to_bits rec2.right)]);
+  let uid : user_id = roundtrip (77 : user_id) in
+  print_endline (Int.to_string uid);
+  let q : quad = roundtrip (1, "q", true, '!') in
+  (match q with a, b, c, d ->
+     print_endline (S.concat ":" [Int.to_string a; b; Core.Bool.to_string c; Char.to_string d]));
+  (* Reject out-of-range variant tag cleanly. *)
+  let bad_bytes = W.encode 99u32 in
+  (match (W.decode bad_bytes : result[shape, string]) with
+   | Ok _ -> print_endline "unexpected-ok"
+   | Error msg -> print_endline msg);
+  [%expect {|
+    3:-4:pt
+    Empty Circle:5 Rect:3:4 Named:pt:3
+    k:42
+    6
+    12:4612811918334230528
+    77
+    1:q:true:!
+    invalid shape variant tag: 99
+  |}]
+
+let%expect_test "Wire codec and of_sexp adapters" =
+  let implicit module Raw_wire : W.S with type t = string = struct
+    type t = string
+    let write (w : W.Writer.t @ local) (x : string) = W.write_codec Serialization.Codec.bytes w x
+    let read (r : W.Reader.t @ local) = W.read_codec Serialization.Codec.bytes r
+  end in
+  let bytes = W.encode {Raw_wire} "raw-bytes" in
+  (match W.decode {Raw_wire} bytes with
+   | Ok s -> print_endline s
+   | Error e -> print_endline e);
+  let module S_int = (val W.of_sexp {Core.Sexp.Int_sexp} () : W.S with type t = int) in
+  let implicit module W_int : W.S with type t = int = struct
+    type t = int
+    let write (w : W.Writer.t @ local) (x : int) = S_int.write w x
+    let read (r : W.Reader.t @ local) = S_int.read r
+  end in
+  let encoded = W.encode {W_int} (-12345) in
+  (match W.decode {W_int} encoded with
+   | Ok n -> print_endline (Int.to_string n)
+   | Error e -> print_endline e);
+  [%expect {|
+    raw-bytes
+    -12345
+  |}]
+
+let sq_task = P.task "test_sq" (fun (x : int) -> Int.mul x x)
+
+let macro_task = .~(P.fn .< fun (p : point) -> Int.add p.x p.y >.)
+
+(* Regression [MEDIUM #3]: Repeated macro expansion of Parallel.Pool.fn from the exact
+   same source span produces distinct collision-free task IDs. *)
+let make_inc_task (_ : unit) : Stag.Expr.t =
+  P.fn .< fun (x : int) -> Int.add x 1 >.
+
+let inc_task_1 = .~(make_inc_task ())
+let inc_task_2 = .~(make_inc_task ())
+
+let boom_task = P.task "test_boom" (fun (x : int) ->
+  match Int.equal x 0 with
+  | true -> raise (Failure "zero-boom")
+  | false -> Int.mul x 10)
+
+(* Regression [HIGH #3]: same-pool re-entry from custom Wire encoder AND decoder. *)
+let active_reentry_pool : ptr[option[P.t]] = Ptr.make None
+
+type pool_reentry_req = {pr_x : int; pr_tag : string}
+type pool_reentry_rep = {pr_sum : int; pr_echo : string}
+
+implicit module Pool_reentry_req_wire : W.S with type t = pool_reentry_req = struct
+  type t = pool_reentry_req
+  let write (w : W.Writer.t @ local) (x : t) =
+    W.Writer.svarint w x.pr_x;
+    let bonus =
+      match active_reentry_pool.* with
+      | None -> 0
+      | Some pool ->
+        match P.await pool (P.submit pool sq_task x.pr_x) with
+        | Ok sq -> sq
+        | Error _ -> raise (Failure "nested encode submit failed")
+    in
+    W.Writer.svarint w bonus;
+    W.Writer.string w x.pr_tag
+  let read (r : W.Reader.t @ local) : t =
+    let x = W.Reader.svarint r in
+    let bonus = W.Reader.svarint r in
+    let tag = W.Reader.string r in
+    {pr_x = Int.add x bonus; pr_tag = tag}
+end
+
+implicit module Pool_reentry_rep_wire : W.S with type t = pool_reentry_rep = struct
+  type t = pool_reentry_rep
+  let write (w : W.Writer.t @ local) (x : t) =
+    W.Writer.svarint w x.pr_sum;
+    W.Writer.string w x.pr_echo
+  let read (r : W.Reader.t @ local) : t =
+    let sum = W.Reader.svarint r in
+    let extra =
+      match active_reentry_pool.* with
+      | None -> 0
+      | Some pool ->
+        match P.await pool (P.submit pool sq_task 2) with
+        | Ok sq -> sq
+        | Error _ -> raise (Failure "nested decode submit failed")
+    in
+    let echo = W.Reader.string r in
+    {pr_sum = Int.add sum extra; pr_echo = echo}
+end
+
+let reentry_task = P.task "test_pool_reentry" (fun (req : pool_reentry_req) ->
+  {pr_sum = Int.add req.pr_x 1; pr_echo = req.pr_tag})
+
+(* Regression [HIGH]: side-job submit without immediate await inside Wire encoder
+   must still encode each map slot strictly once. *)
+let side_pool_ref : ptr[option[P.t]] = Ptr.make None
+let side_encode_count = Ptr.make 0
+let saved_side_handles : ptr[list[P.handle[int]]] = Ptr.make []
+
+type side_job_req = {sj_n : int}
+
+implicit module Side_job_req_wire : W.S with type t = side_job_req = struct
+  type t = side_job_req
+  let write (w : W.Writer.t @ local) (x : t) =
+    side_encode_count.* <- Int.add side_encode_count.* 1;
+    (match side_pool_ref.* with
+     | None -> ()
+     | Some pool ->
+       let h = P.submit pool sq_task x.sj_n in
+       saved_side_handles.* <- Cons (Box.make (h, saved_side_handles.*)));
+    W.Writer.svarint w x.sj_n
+  let read (r : W.Reader.t @ local) : t =
+    {sj_n = W.Reader.svarint r}
+end
+
+let side_job_task = P.task "test_side_job" (fun (req : side_job_req) -> Int.add req.sj_n 1)
+
+let%expect_test "Pool map, map_ok, submit/await/wait_any, macro fn, exceptions and validation" =
+  (* Regression [HIGH #4], [LOW #7] & hygiene: reentrant Wire, qualified A.t/B.t + derive_as. *)
+  let sh = roundtrip {w = 11; r = "hygiene"; v = true; tag = 7; v0 = 99} in
+  print_endline (S.concat ":" [Int.to_string sh.w; sh.r; Int.to_string sh.tag; Int.to_string sh.v0]);
+  let qa = roundtrip {Qual_a.qa = 5} in
+  let qb = roundtrip {Qual_b.qb = "beta"} in
+  let qc = roundtrip {Qual_c.qc = true} in
+  let pn = roundtrip {Path_A.B.ab_nested = 77} in
+  let pf = roundtrip {Path_A_B.ab_flat = "flat"} in
+  print_endline (S.concat ":" [Int.to_string qa.qa; qb.qb; match qc.qc with true -> "true" | false -> "false"; Int.to_string pn.ab_nested; pf.ab_flat]);
+  let reent = roundtrip {before = "outer-start"; inner = Nested (42, "inner-payload"); after = 777} in
+  (match reent.inner with
+   | Nested (n, s) ->
+     print_endline (S.concat ":" [reent.before; Int.to_string n; s; Int.to_string reent.after]));
+  P.with_inline_pool (fun pool ->
+      active_reentry_pool.* <- Some pool;
+      (match P.await pool (P.submit pool reentry_task {pr_x = 3; pr_tag = "nested"}) with
+       | Ok rep -> print_endline (S.concat ":" ["reentry"; Int.to_string rep.pr_sum; rep.pr_echo])
+       | Error _ -> print_endline "reentry-err");
+      active_reentry_pool.* <- None;
+      side_pool_ref.* <- Some pool;
+      side_encode_count.* <- 0;
+      saved_side_handles.* <- [];
+      (match P.map_ok pool side_job_task [{sj_n = 2}; {sj_n = 3}; {sj_n = 4}] with
+       | Ok xs ->
+         let side_vals =
+           L.map
+             (fun h -> match P.await pool h with Ok v -> v | Error _ -> -1)
+             (L.rev saved_side_handles.*)
+         in
+         print_endline
+           (S.concat ":"
+              ["side";
+               Int.to_string side_encode_count.*;
+               S.concat "," (L.map Int.to_string xs);
+               S.concat "," (L.map Int.to_string side_vals)])
+       | Error _ -> print_endline "side-err");
+      side_pool_ref.* <- None;
+      (match P.map_ok pool sq_task [1; 2; 3; 4; 5] with
+       | Ok xs -> print_endline (S.concat "," (L.map Int.to_string xs))
+       | Error _ -> print_endline "err");
+      let pts = [{x = 1; y = 2; label = "a"}; {x = 10; y = 20; label = "b"}] in
+      (match P.map_ok pool macro_task pts with
+       | Ok xs -> print_endline (S.concat "," (L.map Int.to_string xs))
+       | Error _ -> print_endline "err");
+      (match P.await pool (P.submit pool inc_task_1 10), P.await pool (P.submit pool inc_task_2 20) with
+       | Ok a, Ok b -> print_endline (S.concat "," [Int.to_string a; Int.to_string b])
+       | _ -> print_endline "inc-err");
+      let h1 = P.submit pool boom_task 0 in
+      let h2 = P.submit pool boom_task 5 in
+      (match P.await pool h1 with
+       | Error (P.Worker_failed msg) -> print_endline msg
+       | _ -> print_endline "unexpected");
+      (match P.await pool h2 with
+       | Ok n -> print_endline (Int.to_string n)
+       | _ -> print_endline "unexpected");
+      let h3 = P.submit pool sq_task 6 in
+      let h4 = P.submit pool sq_task 7 in
+      (match P.wait_any pool [h3; h4] with
+       | Some (0, Ok 36) ->
+         (match P.await pool h4 with
+          | Ok 49 -> print_endline "wait_any-ok"
+          | _ -> print_endline "wait_any-bad2")
+       | Some (1, Ok 49) ->
+         (match P.await pool h3 with
+          | Ok 36 -> print_endline "wait_any-ok"
+          | _ -> print_endline "wait_any-bad1")
+       | _ -> print_endline "wait_any-bad"));
+  (* Duplicate task name rejected. *)
+  (match P.task "test_sq" (fun (x : int) -> x) with
+   | _ -> print_endline "dup-unexpected"
+   | exception Invalid_argument _ -> print_endline "dup-rejected");
+  (* Invalid worker count rejected. *)
+  (match P.with_pool 0 (fun _ -> ()) with
+   | () -> print_endline "zero-unexpected"
+   | exception Invalid_argument _ -> print_endline "zero-rejected");
+  (* Closed pool rejected. *)
+  let leaked_pool = Ptr.make None in
+  P.with_inline_pool (fun pool -> leaked_pool.* <- Some pool);
+  (match leaked_pool.* with
+   | None -> ()
+   | Some closed ->
+     match P.submit closed sq_task 1 with
+     | _ -> print_endline "closed-unexpected"
+     | exception Invalid_argument _ -> print_endline "closed-rejected");
+  (* Wrong pool handle rejected. *)
+  P.with_inline_pool (fun p1 ->
+    P.with_inline_pool (fun p2 ->
+      let h = P.submit p1 sq_task 9 in
+      (match P.await p2 h with
+       | _ -> print_endline "wrong-unexpected"
+       | exception Invalid_argument _ -> print_endline "wrong-rejected");
+      let _ = P.await p1 h in
+      ()));
+  (* Calling with_pool outside Parallel.Pool.main on OS backends raises instead of fork-bombing. *)
+  (match Int.equal (P.pid ()) 0 with
+   | true -> print_endline "main-guard-ok"
+   | false ->
+     match P.with_pool 1 (fun _ -> ()) with
+     | () -> print_endline "main-guard-unexpected"
+     | exception Invalid_argument _ -> print_endline "main-guard-ok");
+  [%expect {|
+    11:hygiene:7:99
+    5:beta:true:77:flat
+    outer-start:42:inner-payload:777
+    reentry:17:nested
+    side:3:3,4,5:4,9,16
+    1,4,9,16,25
+    3,30
+    11,21
+    Failure: zero-boom
+    50
+    wait_any-ok
+    dup-rejected
+    zero-rejected
+    closed-rejected
+    wrong-rejected
+    main-guard-ok
+  |}]

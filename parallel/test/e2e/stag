@@ -1,0 +1,1 @@
+(executable (name parallel_e2e) (libraries parallel serialization))

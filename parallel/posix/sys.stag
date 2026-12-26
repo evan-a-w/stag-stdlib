@@ -1,0 +1,120 @@
+type worker = int
+type buf = int
+type spawn_outcome = Exited of int | Signaled of int | Timed_out
+
+external raw_error : int -> string = "parallel_error"
+external cpu_count : unit -> int = "parallel_cpu_count" [@@noalloc]
+external pid : unit -> int = "parallel_pid" [@@noalloc]
+external monotonic_ns : unit -> int = "parallel_monotonic_ns" [@@noalloc]
+external raw_env : string -> ptr[string] -> int = "parallel_env"
+external raw_write_stderr : string -> int = "parallel_write_stderr" [@@noalloc]
+external raw_executable : ptr[string] -> int = "parallel_executable_path"
+
+external buf_create : int -> buf = "parallel_buf_create" [@@noalloc]
+external buf_free : buf -> unit = "parallel_buf_free" [@@noalloc]
+external buf_clear : buf @ local -> unit = "parallel_buf_clear" [@@noalloc]
+external buf_len : buf @ local -> int = "parallel_buf_len" [@@noalloc]
+external buf_write_u8 : buf @ local -> int -> unit = "parallel_buf_write_u8" [@@noalloc]
+external buf_write_u16le : buf @ local -> int -> unit = "parallel_buf_write_u16le" [@@noalloc]
+external buf_write_u32le : buf @ local -> int -> unit = "parallel_buf_write_u32le" [@@noalloc]
+external buf_write_i64le : buf @ local -> int -> unit = "parallel_buf_write_i64le" [@@noalloc]
+external buf_write_uvarint : buf @ local -> int -> unit = "parallel_buf_write_uvarint" [@@noalloc]
+external buf_write_svarint : buf @ local -> int -> unit = "parallel_buf_write_svarint" [@@noalloc]
+external buf_write_bytes : buf @ local -> string -> unit = "parallel_buf_write_bytes" [@@noalloc]
+external buf_read_u8 : buf @ local -> int -> int = "parallel_buf_read_u8" [@@noalloc]
+external buf_read_u16le : buf @ local -> int -> int = "parallel_buf_read_u16le" [@@noalloc]
+external buf_read_u32le : buf @ local -> int -> int = "parallel_buf_read_u32le" [@@noalloc]
+external buf_read_i64le : buf @ local -> int -> int = "parallel_buf_read_i64le" [@@noalloc]
+external buf_read_bytes : buf @ local -> int -> int -> string = "parallel_buf_read_bytes"
+external buf_to_string : buf @ local -> string = "parallel_buf_to_string"
+external buf_set_string : buf @ local -> string -> unit = "parallel_buf_set_string" [@@noalloc]
+
+external raw_spawn_worker : buf -> ptr[int] @ local -> int = "parallel_spawn_worker" [@@noalloc]
+external raw_worker_send_buf : int -> buf -> int = "parallel_worker_send_buf" [@@noalloc]
+external raw_worker_recv_any_buf : buf -> int -> buf -> ptr[int] @ local -> ptr[int] @ local -> ptr[int] @ local -> int = "parallel_worker_recv_any_buf" [@@noalloc]
+external raw_worker_close : int -> ptr[int] @ local -> int = "parallel_worker_close" [@@noalloc]
+external raw_worker_ipc_read_buf : buf -> int = "parallel_worker_ipc_read_buf" [@@noalloc]
+external raw_worker_ipc_write_buf : buf -> int = "parallel_worker_ipc_write_buf" [@@noalloc]
+
+module L = Core.List
+module S = Core.String
+
+let worker_id (w : worker) = w
+
+let result status value =
+  match status with 0 -> Ok value | n -> Error (raw_error n)
+
+let decode_outcome code =
+  match Int.lt code 0 with
+  | true -> Signaled (Int.sub 0 code)
+  | false -> Exited code
+
+let env key =
+  let p = Ptr.make "" in
+  match raw_env key p with
+  | 0 -> Some p.*
+  | _ -> None
+
+let write_stderr data = result (raw_write_stderr data) ()
+
+let running_in_jit (_ : unit) =
+  match env "STAG_JIT_PID" with
+  | Some jit_pid -> S.equal jit_pid (Int.to_string (pid ()))
+  | None -> false
+
+let worker_argv (_ : unit) =
+  match running_in_jit () with
+  | true ->
+    Error
+      "Parallel.Pool.with_pool cannot spawn OS workers inside stag-jit (compile with --target=native or use Parallel.Pool.with_inline_pool)"
+  | false ->
+    let p = Ptr.make "" in
+    match raw_executable p with
+    | 0 -> Ok [|p.*|]
+    | n -> Error (raw_error n)
+
+let spawn_worker argv extra_env =
+  let spec = buf_create 256 in
+  let write_field s =
+    buf_write_u32le spec (S.length s);
+    buf_write_bytes spec s
+  in
+  let args = Array.to_list argv in
+  buf_write_u32le spec (L.length args);
+  L.iter write_field args;
+  buf_write_u32le spec (L.length extra_env);
+  L.iter (fun pair -> match pair with k, v -> write_field k; write_field v) extra_env;
+  let out_id = Ptr.make 0 in
+  let rc = raw_spawn_worker spec out_id in
+  buf_free spec;
+  result rc out_id.*
+
+let worker_send_buf (w : worker) (b : buf) = result (raw_worker_send_buf w b) ()
+
+let worker_recv_any_buf (ids_buf : buf) timeout_ms (dst_buf : buf) =
+  region_
+    let out_id = stack_ Ptr.make 0 in
+    let out_kind = stack_ Ptr.make 0 in
+    let out_status = stack_ Ptr.make 0 in
+    match raw_worker_recv_any_buf ids_buf timeout_ms dst_buf out_id out_kind out_status with
+    | -1 -> Ok None
+    | 0 ->
+      (match out_kind.* with
+       | 0 -> Ok (Some (out_id.*, Ok ()))
+       | _ -> Ok (Some (out_id.*, Error (decode_outcome out_status.*))))
+    | n -> Error (raw_error n)
+
+let worker_close (w : worker) =
+  region_
+    let out_status = stack_ Ptr.make 0 in
+    match raw_worker_close w out_status with
+    | 0 -> Ok (decode_outcome out_status.*)
+    | n -> Error (raw_error n)
+
+let worker_ipc_read_buf (b : buf) =
+  match raw_worker_ipc_read_buf b with
+  | -1 -> Ok false
+  | 0 -> Ok true
+  | n -> Error (raw_error n)
+
+let worker_ipc_write_buf (b : buf) = result (raw_worker_ipc_write_buf b) ()

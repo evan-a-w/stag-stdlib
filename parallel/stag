@@ -1,0 +1,13 @@
+(library (name parallel) (libraries serialization)
+ (select sys
+  ((native posix) (implementation posix/sys.stag)
+    (c_sources posix/parallel_posix.c) (c_libraries pthread))
+  ((js node) (implementation node/sys.stag)
+    (js_externals node/parallel_node.mjs))
+  ((js browser) (implementation portable/sys.stag))
+  ((interpreter) (implementation portable/sys.stag)))
+ (select transport
+  ((native posix) (implementation os/transport.stag))
+  ((js node) (implementation os/transport.stag))
+  ((js browser) (implementation portable/transport.stag))
+  ((interpreter) (implementation portable/transport.stag))))
