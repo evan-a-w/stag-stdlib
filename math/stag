@@ -1,0 +1,1 @@
+(library (name math) (compiled_only) (c_sources math_ffi.c) (c_libraries m))

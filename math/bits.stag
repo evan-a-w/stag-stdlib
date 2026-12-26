@@ -1,0 +1,37 @@
+external c_popcnt_u64 : u64 -> int = "stag_math_popcnt_u64"
+external c_ctz_u64 : u64 -> int = "stag_math_ctz_u64"
+external c_clz_u64 : u64 -> int = "stag_math_clz_u64"
+
+let popcnt = c_popcnt_u64
+let ctz = c_ctz_u64
+let clz = c_clz_u64
+
+let lowest_set_bit x = U64.band x (U64.neg x)
+
+let clear_lowest_set_bit x = U64.band x (U64.sub x 1u64)
+
+let bit i = U64.lsl 1u64 i
+
+let has_bit x i = Bool.not (U64.equal (U64.band x (bit i)) 0u64)
+
+let set_bit x i = U64.bor x (bit i)
+
+let clear_bit x i = U64.band x (U64.bnot (bit i))
+
+let iter_set_bits f mask =
+  let loop m =
+    match U64.equal m 0u64 with
+    | true -> ()
+    | false ->
+      f (ctz m);
+      loop (clear_lowest_set_bit m)
+  in
+  loop mask
+
+let fold_set_bits f init mask =
+  let loop acc m =
+    match U64.equal m 0u64 with
+    | true -> acc
+    | false -> loop (f acc (ctz m)) (clear_lowest_set_bit m)
+  in
+  loop init mask

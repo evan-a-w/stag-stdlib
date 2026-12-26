@@ -1,0 +1,118 @@
+(* Scalar math utilities for f32 and f64, plus the [Scalar] modular implicit. *)
+
+module F32_math : sig
+  val pi : f32
+  val two_pi : f32
+  val half_pi : f32
+  val epsilon : f32
+  (* Largest finite binary32 value (FLT_MAX, bits 0x7f7fffff). *)
+  val max_finite : f32
+  val inf : f32
+  val neg_inf : f32
+
+  val sqrt : f32 -> f32
+  val floor : f32 -> f32
+  val ceil : f32 -> f32
+  val sin : f32 -> f32
+  val cos : f32 -> f32
+  val atan2 : f32 -> f32 -> f32
+  val acos : f32 -> f32
+  val copysign : f32 -> f32 -> f32
+  val fma : f32 -> f32 -> f32 -> f32
+
+  (* min and max return the numeric operand when exactly one argument is NaN. *)
+  val min : f32 -> f32 -> f32
+  val max : f32 -> f32 -> f32
+  (* [clamp lo hi x] clamps [x] into the closed interval [[lo, hi]]. *)
+  val clamp : f32 -> f32 -> f32 -> f32
+  (* [lerp a b t] computes [a + (b - a) * t]. *)
+  val lerp : f32 -> f32 -> f32 -> f32
+  (* [approx_eq eps a b] holds when [|a - b| <= eps]. *)
+  val approx_eq : f32 -> f32 -> f32 -> bool
+  val is_nan : f32 -> bool
+  val is_finite : f32 -> bool
+
+  val of_int : int -> f32
+  val to_int_trunc : f32 -> int
+  val to_int_floor : f32 -> int
+  val of_f64 : f64 -> f32
+  val to_f64 : f32 -> f64
+
+  (* [to_string_fixed decimals x] clamps decimals to [0, 18], uses a decimal
+     point in every locale and removes the sign of rounded zero. *)
+  val to_string_fixed : int -> f32 -> string
+end
+
+module F64_math : sig
+  val pi : f64
+  val two_pi : f64
+  val half_pi : f64
+  val epsilon : f64
+  (* Largest finite binary64 value (DBL_MAX, bits 0x7fefffffffffffff). *)
+  val max_finite : f64
+  val inf : f64
+  val neg_inf : f64
+
+  val sqrt : f64 -> f64
+  val floor : f64 -> f64
+  val ceil : f64 -> f64
+  val sin : f64 -> f64
+  val cos : f64 -> f64
+  val atan2 : f64 -> f64 -> f64
+  val acos : f64 -> f64
+  val copysign : f64 -> f64 -> f64
+  val fma : f64 -> f64 -> f64 -> f64
+
+  (* min and max return the numeric operand when exactly one argument is NaN. *)
+  val min : f64 -> f64 -> f64
+  val max : f64 -> f64 -> f64
+  (* [clamp lo hi x] clamps [x] into the closed interval [[lo, hi]]. *)
+  val clamp : f64 -> f64 -> f64 -> f64
+  (* [lerp a b t] computes [a + (b - a) * t]. *)
+  val lerp : f64 -> f64 -> f64 -> f64
+  (* [approx_eq eps a b] holds when [|a - b| <= eps]. *)
+  val approx_eq : f64 -> f64 -> f64 -> bool
+  val is_nan : f64 -> bool
+  val is_finite : f64 -> bool
+
+  val of_int : int -> f64
+  val to_int_trunc : f64 -> int
+  val to_int_floor : f64 -> int
+  val of_f32 : f32 -> f64
+  val to_f32 : f64 -> f32
+
+  (* [to_string_fixed decimals x] clamps decimals to [0, 18], uses a decimal
+     point in every locale and removes the sign of rounded zero. *)
+  val to_string_fixed : int -> f64 -> string
+end
+
+module type Scalar = sig
+  type t
+  val zero : t
+  val one : t
+  val add : t -> t -> t
+  val sub : t -> t -> t
+  val mul : t -> t -> t
+  val div : t -> t -> t
+  val neg : t -> t
+  val abs : t -> t
+  val sqrt : t -> t
+  val min : t -> t -> t
+  val max : t -> t -> t
+  val lt : t -> t -> bool
+  val le : t -> t -> bool
+  val equal : t -> t -> bool
+  val of_int : int -> t
+end
+
+implicit module F32_scalar : Scalar with type t = f32
+implicit module F64_scalar : Scalar with type t = f64
+
+(* Generic helpers parameterised over [{S : Scalar}]. *)
+
+(* [clamp lo hi x] clamps [x] into [[lo, hi]]. *)
+val clamp : {S : Scalar} -> S.t -> S.t -> S.t -> S.t
+(* [lerp a b t] computes [a + (b - a) * t]. *)
+val lerp : {S : Scalar} -> S.t -> S.t -> S.t -> S.t
+(* [approx_eq eps a b] holds when [|a - b| <= eps]. *)
+val approx_eq : {S : Scalar} -> S.t -> S.t -> S.t -> bool

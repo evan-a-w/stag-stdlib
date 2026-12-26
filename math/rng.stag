@@ -1,0 +1,80 @@
+module Fm = Scalar.F32_math
+module Dm = Scalar.F64_math
+
+type t = {s0 : u64; s1 : u64; s2 : u64; s3 : u64}
+
+let%expect_test "xoshiro256 state occupies 32 bytes" =
+  print_endline (Int.to_string (Stag.Layout.size_of (type t)));
+  [%expect {| 32 |}]
+
+let to_state r = (r.s0, r.s1, r.s2, r.s3)
+
+let of_state state =
+  match state with
+  | s0, s1, s2, s3 ->
+    match U64.equal (U64.bor (U64.bor s0 s1) (U64.bor s2 s3)) 0u64 with
+    | true -> None
+    | false -> Some {s0 = s0; s1 = s1; s2 = s2; s3 = s3}
+
+let splitmix64 state =
+  let next_state = U64.add state 11400714819323198485u64 in (* 0x9e3779b97f4a7c15 *)
+  let z1 = U64.mul (U64.bxor next_state (U64.lsr next_state 30)) 13787848793156543929u64 in (* 0xbf58476d1ce4e5b9 *)
+  let z2 = U64.mul (U64.bxor z1 (U64.lsr z1 27)) 10723151780598845931u64 in (* 0x94d049bb133111eb *)
+  let out = U64.bxor z2 (U64.lsr z2 31) in
+  (out, next_state)
+
+let seed s =
+  match splitmix64 s with
+  | s0, st0 ->
+    match splitmix64 st0 with
+    | s1, st1 ->
+      match splitmix64 st1 with
+      | s2, st2 ->
+        match splitmix64 st2 with
+        | s3, _ -> {s0 = s0; s1 = s1; s2 = s2; s3 = s3}
+
+let rotl x k =
+  U64.bor (U64.lsl x k) (U64.lsr x (Int.sub 64 k))
+
+let next_u64 r =
+  let result = U64.mul (rotl (U64.mul r.s1 5u64) 7) 9u64 in
+  let t = U64.lsl r.s1 17 in
+  let s2_a = U64.bxor r.s2 r.s0 in
+  let s3_a = U64.bxor r.s3 r.s1 in
+  let s1_n = U64.bxor r.s1 s2_a in
+  let s0_n = U64.bxor r.s0 s3_a in
+  let s2_n = U64.bxor s2_a t in
+  let s3_n = rotl s3_a 45 in
+  (result, {s0 = s0_n; s1 = s1_n; s2 = s2_n; s3 = s3_n})
+
+let next_f32_01 r =
+  match next_u64 r with
+  | v, next_r ->
+    let top24 = U64.to_int (U64.lsr v 40) in
+    (* 2^-24 = 1.0 / 16777216.0 is exact in IEEE-754 binary32. *)
+    let f = F32.mul (Fm.of_int top24) 5.9604644775390625e-8f32 in
+    (f, next_r)
+
+let next_f64_01 r =
+  match next_u64 r with
+  | v, next_r ->
+    let top53 = U64.to_int (U64.lsr v 11) in
+    (* 2^-53 = 1.0 / 9007199254740992.0 is exact in IEEE-754 binary64. *)
+    let f = F64.mul (Dm.of_int top53) 1.1102230246251565e-16f64 in
+    (f, next_r)
+
+let next_range_int r lo hi =
+  match Int.ge lo hi with
+  | true -> raise (Invalid_argument "Rng.next_range_int: empty range")
+  | false ->
+    let span = U64.sub (U64.of_int hi) (U64.of_int lo) in
+    let threshold = U64.rem (U64.neg span) span in
+    let loop cur =
+      match next_u64 cur with
+      | v, next_r ->
+        match U64.lt v threshold with
+        | true -> loop next_r
+        | false ->
+          (U64.to_int (U64.add (U64.of_int lo) (U64.rem v span)), next_r)
+    in
+    loop r

@@ -11,6 +11,7 @@ live in [stag-web](https://github.com/evan-a-w/stag-web).
 | [async](async) | Coroutines, channels, clocks and cancellation scopes |
 | [serialization](serialization) | S-expressions, JSON, UTF-8 and binary framing |
 | [rpc](rpc) | Typed endpoints, routing and snapshot subscriptions |
+| [math](math) | Native scalar float math, 64-bit bit intrinsics and deterministic PRNG |
 | [native](native) | POSIX readiness loop, timers, TCP and asynchronous file I/O |
 
 The prelude and Core sources were imported unchanged from

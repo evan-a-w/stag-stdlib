@@ -1,0 +1,1 @@
+(test (name math_test) (libraries math) (compiled_only))

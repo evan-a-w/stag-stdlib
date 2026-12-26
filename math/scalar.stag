@@ -1,0 +1,175 @@
+(* C <math.h> direct bindings *)
+external c_sqrtf : f32 -> f32 = "sqrtf"
+external c_floorf : f32 -> f32 = "floorf"
+external c_ceilf : f32 -> f32 = "ceilf"
+external c_sinf : f32 -> f32 = "sinf"
+external c_cosf : f32 -> f32 = "cosf"
+external c_atan2f : f32 -> f32 -> f32 = "atan2f"
+external c_acosf : f32 -> f32 = "acosf"
+external c_copysignf : f32 -> f32 -> f32 = "copysignf"
+external c_fmaf : f32 -> f32 -> f32 -> f32 = "fmaf"
+
+external c_sqrt : f64 -> f64 = "sqrt"
+external c_floor : f64 -> f64 = "floor"
+external c_ceil : f64 -> f64 = "ceil"
+external c_sin : f64 -> f64 = "sin"
+external c_cos : f64 -> f64 = "cos"
+external c_atan2 : f64 -> f64 -> f64 = "atan2"
+external c_acos : f64 -> f64 = "acos"
+external c_copysign : f64 -> f64 -> f64 = "copysign"
+external c_fma : f64 -> f64 -> f64 -> f64 = "fma"
+
+(* C shim bindings from math_ffi.c *)
+external c_f32_of_int : int -> f32 = "stag_math_f32_of_int"
+external c_f32_to_int_trunc : f32 -> int = "stag_math_f32_to_int_trunc"
+external c_f32_to_int_floor : f32 -> int = "stag_math_f32_to_int_floor"
+external c_f64_of_int : int -> f64 = "stag_math_f64_of_int"
+external c_f64_to_int_trunc : f64 -> int = "stag_math_f64_to_int_trunc"
+external c_f64_to_int_floor : f64 -> int = "stag_math_f64_to_int_floor"
+external c_f32_of_f64 : f64 -> f32 = "stag_math_f32_of_f64"
+external c_f64_of_f32 : f32 -> f64 = "stag_math_f64_of_f32"
+external c_f32_to_string_fixed : int -> f32 -> string = "stag_math_f32_to_string_fixed"
+external c_f64_to_string_fixed : int -> f64 -> string = "stag_math_f64_to_string_fixed"
+
+module F32_math = struct
+  let pi = 3.14159265358979323846f32
+  let two_pi = 6.28318530717958647692f32
+  let half_pi = 1.57079632679489661923f32
+  let epsilon = 1e-6f32
+  let max_finite = F32.of_bits 2139095039u32
+  let inf = F32.div 1.0f32 0.0f32
+  let neg_inf = F32.div (-1.0f32) 0.0f32
+
+  let sqrt = c_sqrtf
+  let floor = c_floorf
+  let ceil = c_ceilf
+  let sin = c_sinf
+  let cos = c_cosf
+  let atan2 = c_atan2f
+  let acos = c_acosf
+  let copysign = c_copysignf
+  let fma = c_fmaf
+
+  external min : f32 -> f32 -> f32 = "fminf"
+  external max : f32 -> f32 -> f32 = "fmaxf"
+
+  let clamp lo hi x = min hi (max lo x)
+
+  let lerp a b t = F32.add a (F32.mul (F32.sub b a) t)
+
+  let approx_eq eps a b = F32.le (F32.abs (F32.sub a b)) eps
+
+  let is_nan x = Bool.not (F32.equal x x)
+
+  let is_finite x = F32.lt (F32.abs x) inf
+
+  let of_int = c_f32_of_int
+  let to_int_trunc = c_f32_to_int_trunc
+  let to_int_floor = c_f32_to_int_floor
+  let of_f64 = c_f32_of_f64
+  let to_f64 = c_f64_of_f32
+  let to_string_fixed = c_f32_to_string_fixed
+end
+
+module F64_math = struct
+  let pi = 3.14159265358979323846f64
+  let two_pi = 6.28318530717958647692f64
+  let half_pi = 1.57079632679489661923f64
+  let epsilon = 1e-12f64
+  let max_finite = F64.of_bits 9218868437227405311u64
+  let inf = F64.div 1.0f64 0.0f64
+  let neg_inf = F64.div (-1.0f64) 0.0f64
+
+  let sqrt = c_sqrt
+  let floor = c_floor
+  let ceil = c_ceil
+  let sin = c_sin
+  let cos = c_cos
+  let atan2 = c_atan2
+  let acos = c_acos
+  let copysign = c_copysign
+  let fma = c_fma
+
+  external min : f64 -> f64 -> f64 = "fmin"
+  external max : f64 -> f64 -> f64 = "fmax"
+
+  let clamp lo hi x = min hi (max lo x)
+
+  let lerp a b t = F64.add a (F64.mul (F64.sub b a) t)
+
+  let approx_eq eps a b = F64.le (F64.abs (F64.sub a b)) eps
+
+  let is_nan x = Bool.not (F64.equal x x)
+
+  let is_finite x = F64.lt (F64.abs x) inf
+
+  let of_int = c_f64_of_int
+  let to_int_trunc = c_f64_to_int_trunc
+  let to_int_floor = c_f64_to_int_floor
+  let of_f32 = c_f64_of_f32
+  let to_f32 = c_f32_of_f64
+  let to_string_fixed = c_f64_to_string_fixed
+end
+
+module type Scalar = sig
+  type t
+  val zero : t
+  val one : t
+  val add : t -> t -> t
+  val sub : t -> t -> t
+  val mul : t -> t -> t
+  val div : t -> t -> t
+  val neg : t -> t
+  val abs : t -> t
+  val sqrt : t -> t
+  val min : t -> t -> t
+  val max : t -> t -> t
+  val lt : t -> t -> bool
+  val le : t -> t -> bool
+  val equal : t -> t -> bool
+  val of_int : int -> t
+end
+
+implicit module F32_scalar : Scalar with type t = f32 = struct
+  type t = f32
+  let zero = 0.0f32
+  let one = 1.0f32
+  let add = F32.add
+  let sub = F32.sub
+  let mul = F32.mul
+  let div = F32.div
+  let neg = F32.neg
+  let abs = F32.abs
+  let sqrt = F32_math.sqrt
+  let min = F32_math.min
+  let max = F32_math.max
+  let lt = F32.lt
+  let le = F32.le
+  let equal = F32.equal
+  let of_int = F32_math.of_int
+end
+
+implicit module F64_scalar : Scalar with type t = f64 = struct
+  type t = f64
+  let zero = 0.0f64
+  let one = 1.0f64
+  let add = F64.add
+  let sub = F64.sub
+  let mul = F64.mul
+  let div = F64.div
+  let neg = F64.neg
+  let abs = F64.abs
+  let sqrt = F64_math.sqrt
+  let min = F64_math.min
+  let max = F64_math.max
+  let lt = F64.lt
+  let le = F64.le
+  let equal = F64.equal
+  let of_int = F64_math.of_int
+end
+
+let clamp {S : Scalar} lo hi x = S.min hi (S.max lo x)
+
+let lerp {S : Scalar} a b t = S.add a (S.mul (S.sub b a) t)
+
+let approx_eq {S : Scalar} eps a b = S.le (S.abs (S.sub a b)) eps

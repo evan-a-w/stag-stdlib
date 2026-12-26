@@ -1,0 +1,252 @@
+module Scalar = Math.Scalar
+module Bits = Math.Bits
+module Rng = Math.Rng
+module F32m = Scalar.F32_math
+module F64m = Scalar.F64_math
+
+let check label ok =
+  match ok with
+  | true -> ()
+  | false -> raise (Failure label)
+
+let print_bool b =
+  print_endline (match b with true -> "true" | false -> "false")
+
+let%expect_test "scalar math, casts, formatting, and modular implicits" =
+  print_endline (F32m.to_string_fixed 3 (F32m.sqrt 9.0f32));
+  print_endline (F32m.to_string_fixed 1 (F32m.floor (-2.3f32)));
+  print_endline (F32m.to_string_fixed 1 (F32m.ceil (-2.3f32)));
+  print_endline (F32m.to_string_fixed 4 (F32m.sin F32m.half_pi));
+  print_endline (F32m.to_string_fixed 4 (F32m.cos F32m.pi));
+  print_endline (F32m.to_string_fixed 4 (F32m.atan2 1.0f32 1.0f32));
+  print_endline (F32m.to_string_fixed 4 (F32m.acos 0.0f32));
+  print_endline (F32m.to_string_fixed 1 (F32m.copysign 3.5f32 (-1.0f32)));
+  print_endline (F32m.to_string_fixed 1 (F32m.fma 2.0f32 3.0f32 4.5f32));
+  print_endline (F64m.to_string_fixed 6 (F64m.sqrt 2.0f64));
+  print_endline (F64m.to_string_fixed 6 (F64m.atan2 0.0f64 (-1.0f64)));
+  print_endline (F64m.to_string_fixed 2 (F64m.fma 1.5f64 4.0f64 0.25f64));
+  print_endline (String.concat " " [
+    Int.to_string (F32m.to_int_trunc 2.7f32);
+    Int.to_string (F32m.to_int_trunc (-2.7f32));
+    Int.to_string (F32m.to_int_floor (-2.3f32));
+    Int.to_string (F64m.to_int_trunc (-9.9f64));
+    Int.to_string (F64m.to_int_floor (-9.1f64));
+    Int.to_string (F64m.to_int_trunc (F64.div 0.0f64 0.0f64));
+  ]);
+  check "f32 of_int" (F32.equal (F32m.of_int (-42)) (-42.0f32));
+  check "f64 of_int" (F64.equal (F64m.of_int 1000000) 1000000.0f64);
+  check "f32/f64 roundtrip" (F32.equal (F32m.of_f64 (F32m.to_f64 0.125f32)) 0.125f32);
+  check "f32 max_finite" (F32m.is_finite F32m.max_finite);
+  check "f64 max_finite" (F64m.is_finite F64m.max_finite);
+  print_endline (String.concat " | " [
+    F32m.to_string_fixed 2 (-0.0f32);
+    F64m.to_string_fixed 3 (-0.0f64);
+    F32m.to_string_fixed 3 (-1e-9f32);
+    F32m.to_string_fixed 2 (-0.006f32);
+    F32m.to_string_fixed 2 (F32.div 0.0f32 0.0f32);
+    F32m.to_string_fixed 2 F32m.inf;
+    F32m.to_string_fixed 2 F32m.neg_inf;
+  ]);
+  let c32 = Scalar.clamp 0.0f32 1.0f32 1.5f32 in
+  let c64 = Scalar.clamp (-2.0f64) 2.0f64 (-5.0f64) in
+  let l32 = Scalar.lerp 10.0f32 20.0f32 0.25f32 in
+  let l64 = Scalar.lerp 100.0f64 200.0f64 0.75f64 in
+  print_endline (String.concat " " [
+    F32m.to_string_fixed 2 c32;
+    F64m.to_string_fixed 2 c64;
+    F32m.to_string_fixed 2 l32;
+    F64m.to_string_fixed 2 l64;
+  ]);
+  print_bool (Scalar.approx_eq 1e-5f32 1.0f32 1.000001f32);
+  print_bool (Scalar.approx_eq 1e-12f64 1.0f64 1.000001f64);
+  [%expect {|
+    3.000
+    -3.0
+    -2.0
+    1.0000
+    -1.0000
+    0.7854
+    1.5708
+    -3.5
+    10.5
+    1.414214
+    3.141593
+    6.25
+    2 -2 -3 -9 -10 0
+    0.00 | 0.000 | 0.000 | -0.01 | nan | inf | -inf
+    1.00 -2.00 12.50 175.00
+    true
+    false
+    |}]
+
+let%expect_test "conversion boundaries, decimal limits and symmetric NaNs" =
+  let lo = -9223372036854775808 in
+  let hi = 9223372036854775807 in
+  let bound32 = 9223372036854775808.0f32 in
+  let bound64 = 9223372036854775808.0f64 in
+  Core.List.iter (fun x ->
+    check "f32 upper" (Int.equal (F32m.to_int_trunc x) hi);
+    check "f32 lower" (Int.equal (F32m.to_int_floor (F32.neg x)) lo)
+  ) [bound32; F32m.inf];
+  Core.List.iter (fun x ->
+    check "f64 upper" (Int.equal (F64m.to_int_floor x) hi);
+    check "f64 lower" (Int.equal (F64m.to_int_trunc (F64.neg x)) lo)
+  ) [bound64; F64m.inf];
+  check "below upper" (Int.equal (F64m.to_int_trunc (F64.sub bound64 1024f64)) 9223372036854774784);
+  let max_str = F64m.to_string_fixed 18 F64m.max_finite in
+  check "DBL_MAX" (Int.equal (String.length max_str) 328);
+  check "decimal point" (Char.equal (String.get max_str 309) '.');
+  let nan32 = F32.div 0f32 0f32 in
+  let nan64 = F64.div 0f64 0f64 in
+  check "float min" (F32.equal (F32m.min nan32 1f32) (F32m.min 1f32 nan32));
+  check "float max" (F32.equal (F32m.max nan32 1f32) (F32m.max 1f32 nan32));
+  check "double min" (F64.equal (F64m.min nan64 1f64) (F64m.min 1f64 nan64));
+  check "double max" (F64.equal (F64m.max nan64 1f64) (F64m.max 1f64 nan64));
+  print_endline (F32m.to_string_fixed 0 (-0.1f32));
+  print_endline (F64m.to_string_fixed (-3) 1.75f64);
+  print_endline (F64m.to_string_fixed 19 1.25f64);
+  [%expect {|
+    0
+    2
+    1.250000000000000000
+    |}]
+
+let%expect_test "u64 bit intrinsics and set-bit iteration" =
+  let zero = 0u64 in
+  let one = 1u64 in
+  let high = U64.lsl 1u64 63 in
+  let all = 18446744073709551615u64 in
+  let show_word name w =
+    print_endline (String.concat " " [
+      name;
+      "pop="; Int.to_string (Bits.popcnt w);
+      "ctz="; Int.to_string (Bits.ctz w);
+      "clz="; Int.to_string (Bits.clz w);
+    ])
+  in
+  show_word "0" zero;
+  show_word "1" one;
+  show_word "1<<63" high;
+  show_word "all" all;
+  check "lowest(0)=0" (U64.equal (Bits.lowest_set_bit zero) 0u64);
+  check "clear_lowest(0)=0" (U64.equal (Bits.clear_lowest_set_bit zero) 0u64);
+  let mask =
+    Bits.set_bit (Bits.set_bit (Bits.set_bit (Bits.set_bit 0u64 0) 5) 31) 63
+  in
+  check "has_bit 5" (Bits.has_bit mask 5);
+  check "not has_bit 6" (Bool.not (Bits.has_bit mask 6));
+  let mask2 = Bits.clear_bit mask 5 in
+  check "cleared 5" (Bool.not (Bits.has_bit mask2 5));
+  check "lowest(mask)=1" (U64.equal (Bits.lowest_set_bit mask) 1u64);
+  check "lowest(clear_lowest(mask))=32" (U64.equal (Bits.lowest_set_bit (Bits.clear_lowest_set_bit mask)) 32u64);
+  let indices = [| |] in
+  let mut visited = 0 in
+  Bits.iter_set_bits (fun i ->
+    Array.push indices i;
+    visited <- Int.add visited 1
+  ) mask;
+  check "visited count" (Int.equal visited 4);
+  let sum = Bits.fold_set_bits (fun acc i -> Int.add acc i) 0 mask in
+  print_endline (String.concat "," (Core.List.map Int.to_string (Array.to_list indices)));
+  print_endline (Int.to_string sum);
+  let check_extremes word count =
+    let seen = Ptr.make 0 in
+    Bits.iter_set_bits (fun i ->
+      check "ascending" (Int.equal i seen.*);
+      seen.* <- Int.add seen.* 1) word;
+    check "count" (Int.equal seen.* count);
+    check "fold" (U64.equal word (Bits.fold_set_bits Bits.set_bit 0u64 word))
+  in
+  check_extremes 0u64 0;
+  check_extremes all 64;
+  [%expect {|
+    0 pop= 0 ctz= 64 clz= 64
+    1 pop= 1 ctz= 0 clz= 63
+    1<<63 pop= 1 ctz= 63 clz= 0
+    all pop= 64 ctz= 0 clz= 0
+    0,5,31,63
+    99
+    |}]
+
+let%expect_test "Rng determinism, float ranges, state validation, and unbiased int ranges" =
+  let r1 = Rng.seed 12345u64 in
+  let r2 = Rng.seed 12345u64 in
+  let r3 = Rng.seed 0u64 in
+  match (Rng.next_u64 r1, Rng.next_u64 r2, Rng.next_u64 r3) with
+  | (a1, r1), (a2, r2), (z1, _) ->
+    match (Rng.next_u64 r1, Rng.next_u64 r2) with
+    | (b1, _), (b2, _) ->
+      check "deterministic 1" (U64.equal a1 a2);
+      check "deterministic 2" (U64.equal b1 b2);
+      check "non-trivial" (Bool.not (U64.equal a1 b1));
+      check "seed 0 non-zero" (Bool.not (U64.equal z1 0u64));
+      print_endline (U64.to_string a1);
+      print_endline (U64.to_string b1);
+      (match Rng.of_state (0u64, 0u64, 0u64, 0u64) with
+       | None -> ()
+       | Some _ -> raise (Failure "accepted absorbing state"));
+      let rng0 = Rng.seed 12345u64 in
+      (match Rng.of_state (Rng.to_state rng0) with
+       | None -> raise (Failure "seed rejected")
+       | Some copy ->
+         match (Rng.next_u64 rng0, Rng.next_u64 copy) with
+         | (x, _), (y, _) -> check "restored stream" (U64.equal x y));
+      (match Rng.next_range_int rng0 10 5 with
+       | exception Invalid_argument _ -> ()
+       | _ -> raise (Failure "inverted range accepted"));
+      (match Rng.next_range_int rng0 (-9223372036854775808) 9223372036854775807 with
+       | x, _ -> check "unsigned span" (Int.equal x 4497466788830827675));
+      let loop_f i rng sum32 sum64 =
+        match Int.ge i 1000 with
+        | true -> (sum32, sum64, rng)
+        | false ->
+          match Rng.next_f32_01 rng with
+          | f32, rng_a ->
+            check "f32 >= 0" (F32.ge f32 0.0f32);
+            check "f32 < 1" (F32.lt f32 1.0f32);
+            match Rng.next_f64_01 rng_a with
+            | f64, rng_b ->
+              check "f64 >= 0" (F64.ge f64 0.0f64);
+              check "f64 < 1" (F64.lt f64 1.0f64);
+              loop_f (Int.add i 1) rng_b
+                (F64.add sum32 (F32m.to_f64 f32))
+                (F64.add sum64 f64)
+      in
+      match loop_f 0 (Rng.seed 99u64) 0.0f64 0.0f64 with
+      | sum32, sum64, rng_after_f ->
+        let mean32 = F64.div sum32 1000.0f64 in
+        let mean64 = F64.div sum64 1000.0f64 in
+        check "mean32 in [0.4, 0.6]" (match (F64.gt mean32 0.4f64, F64.lt mean32 0.6f64) with true, true -> true | _ -> false);
+        check "mean64 in [0.4, 0.6]" (match (F64.gt mean64 0.4f64, F64.lt mean64 0.6f64) with true, true -> true | _ -> false);
+        let counts = Array.make 10 0 in
+        let loop_i i rng =
+          match Int.ge i 1000 with
+          | true -> rng
+          | false ->
+            match Rng.next_range_int rng (-5) 5 with
+            | v, next_rng ->
+              check "v >= -5" (Int.ge v (-5));
+              check "v < 5" (Int.lt v 5);
+              let idx = Int.add v 5 in
+              counts.[idx] <- Int.add counts.[idx] 1;
+              loop_i (Int.add i 1) next_rng
+        in
+        let rng_after_i = loop_i 0 rng_after_f in
+        let check_buckets i =
+          match Int.ge i 10 with
+          | true -> ()
+          | false ->
+            check "bucket hit" (Int.gt counts.[i] 0);
+            check_buckets (Int.add i 1)
+        in
+        check_buckets 0;
+        (match Rng.next_range_int rng_after_i 7 8 with
+         | single, _ -> check "singleton [7,8) == 7" (Int.equal single 7));
+        (match Rng.next_range_int rng_after_i 5 5 with
+         | exception Invalid_argument _ -> print_endline "empty range rejected"
+         | _ -> raise (Failure "expected Invalid_argument"));
+        [%expect {|
+          13720838825685603483
+          2398916695208396998
+          empty range rejected
+          |}]

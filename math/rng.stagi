@@ -1,0 +1,26 @@
+(* Deterministic SplitMix64 + xoshiro256** PRNG over [u64] (32 bytes unboxed). *)
+
+type t
+
+(* State words in xoshiro order. The all-zero state is invalid. *)
+val to_state : t -> u64 * u64 * u64 * u64
+val of_state : (u64 * u64 * u64 * u64) -> option[t]
+
+(* Single SplitMix64 step: returns [(output, next_state)]. *)
+val splitmix64 : u64 -> u64 * u64
+
+(* Seed a xoshiro256** state via 4 SplitMix64 steps. *)
+val seed : u64 -> t
+
+(* Draw the next 64-bit unsigned word and updated state. *)
+val next_u64 : t -> u64 * t
+
+(* Draw a uniform [f32] in [[0.0, 1.0)] using the top 24 bits. *)
+val next_f32_01 : t -> f32 * t
+
+(* Draw a uniform [f64] in [[0.0, 1.0)] using the top 53 bits. *)
+val next_f64_01 : t -> f64 * t
+
+(* [next_range_int rng lo hi] draws a uniform integer in [[lo, hi)] using
+   unbiased rejection sampling. Raises [Invalid_argument] if [lo >= hi]. *)
+val next_range_int : t -> int -> int -> int * t

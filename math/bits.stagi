@@ -1,0 +1,23 @@
+(* 64-bit bit manipulation intrinsics and fast set-bit iteration over [u64]. *)
+
+(* Population count (number of set bits in [0..64]). *)
+val popcnt : u64 -> int
+(* Count trailing zeros ([64] when input is [0u64], else [0..63]). *)
+val ctz : u64 -> int
+(* Count leading zeros ([64] when input is [0u64], else [0..63]). *)
+val clz : u64 -> int
+
+(* Isolate the lowest set bit ([x & -x]); returns [0u64] for [0u64]. *)
+val lowest_set_bit : u64 -> u64
+(* Clear the lowest set bit ([x & (x - 1)]); returns [0u64] for [0u64]. *)
+val clear_lowest_set_bit : u64 -> u64
+
+(* Single-bit helpers for bit index [i] in [0..63]. *)
+val bit : int -> u64
+val has_bit : u64 -> int -> bool
+val set_bit : u64 -> int -> u64
+val clear_bit : u64 -> int -> u64
+
+(* Iterate indices [0..63] of set bits in ascending order. *)
+val iter_set_bits : (int -> unit) -> u64 -> unit
+val fold_set_bits : ('a -> int -> 'a) -> 'a -> u64 -> 'a
