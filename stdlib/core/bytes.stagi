@@ -6,10 +6,11 @@ val set : t @ _[<= writable] -> int @ _ -> char @ _ -> unit @ _
 val make : int @ _ -> char @ _ -> t
 val create : int @ _ -> t
 val init : int @ _ -> (int @ _[>= portable] -> char @ _[<= global gc writable]) @ _ -> t
-val of_string : string @ _[<= global] -> t
-val to_string : t @ _[<= global] -> string
+val of_string : string @ _ -> t
+val to_string : t @ _ -> string
 val copy : t @ 'm0 -> t @ _[>= nonportable gc, >= access('m0)]
-val sub : t @ 'm0[<= global] -> @('m0 >= gc) int @ _ -> int @ _ -> t
+val sub : t @ _ -> int @ _ -> int @ _ -> t
+val sub_string : t @ _ -> int @ _ -> int @ _ -> string
 val fill : t @ _[<= writable] -> int @ _ -> int @ _ -> char @ _ -> unit @ _
 val blit : t @ _ -> int @ _ -> t @ _[<= writable] -> int @ _ -> int @ _ -> unit @ _
 implicit module Free : Free with type t = t

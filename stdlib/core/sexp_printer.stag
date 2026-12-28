@@ -3,21 +3,40 @@
 (* Sexplib's machine format: a space only between unquoted atoms, as in
    [(a"b c"(d)e()f)]. *)
 let to_string t =
-  (* [parts] in reverse; [space]: whether the last is an unquoted atom. *)
-  let add parts space t =
-    match t with
-    | Sexp.Atom s ->
-      (match (must_escape s, space) with
-       | true, _ -> (Cons (.Box.make ( (quote s, parts))), false)
-       | false, true -> (Cons (.Box.make ( (s, Cons (.Box.make ( (" ", parts)))))), true)
-       | false, false -> (Cons (.Box.make ( (s, parts))), true))
-    | Sexp.List [] -> (Cons (.Box.make ( ("()", parts))), false)
-    | Sexp.List ts ->
-      let step acc t = match acc with parts, space -> add parts space t in
-      match List.fold_left step (Cons (.Box.make ( ("(", parts))), false) ts with
-      | parts, _ -> (Cons (.Box.make ( (")", parts))), false)
+  (* [parts] in reverse; [space]: whether the last is an unquoted atom.
+     [cur] is the remaining elements of the current list; [stack] holds the
+     remaining siblings of enclosing open lists. *)
+  let loop cur stack parts space =
+    match cur with
+    | [] ->
+      (match stack with
+       | [] -> String.concat "" (List.rev parts)
+       | Cons * (parent_rest, outer) ->
+         loop parent_rest outer (Cons (.Box.make ((")", parts)))) false)
+    | Cons * (item, siblings) ->
+      match item with
+      | Sexp.Atom s ->
+        (match (must_escape s, space) with
+         | true, _ ->
+           loop siblings stack (Cons (.Box.make ((quote s, parts)))) false
+         | false, true ->
+           loop
+             siblings
+             stack
+             (Cons (.Box.make ((s, Cons (.Box.make ((" ", parts)))))))
+             true
+         | false, false ->
+           loop siblings stack (Cons (.Box.make ((s, parts)))) true)
+      | Sexp.List [] ->
+        loop siblings stack (Cons (.Box.make (("()", parts)))) false
+      | Sexp.List ts ->
+        loop
+          ts
+          (Cons (.Box.make ((siblings, stack))))
+          (Cons (.Box.make (("(", parts))))
+          false
   in
-  match add [] false t with parts, _ -> String.concat "" (List.rev parts)
+  loop [t] [] [] false
 
 (* Sexplib's [to_string_hum]: lists that do not fit on the line are broken,
    their elements packed onto lines indented by one more than the [(], as
@@ -148,55 +167,42 @@ module Pretty = struct
       {out with space_left = Int.pred st.space_left}
   end
 
-  (* [t]'s tokens consed onto [after], of [n] tokens, with their number and
-     [t]'s length on one line. A list is a box indented by 1 of its elements,
-     separated by breaks. A multi-line atom is a box of its lines, all but the
-     last ending with a backslash, all but the first starting with [\n]. *)
-  let tokens t after n =
-    let text s acc =
-      match acc with
+  type frame = {
+    rest : list[Sexp.t];
+    width : int;
+    setter : int;
+    box_known : int;
+  }
+
+  type step = Emit of Sexp.t | Done of int
+
+  let push_text s after n width =
+    (Cons (.Box.make ((Token.Text s, after))),
+     Int.succ n,
+     Int.add width (String.length s))
+
+  let push_lines rev_lines after n width =
+    match rev_lines with
+    | [] -> (after, n, width)
+    | [l] -> push_text (String.escaped l) after n width
+    | Cons * (l, rest) ->
+      match push_text (String.escaped l) after n width with
       | after, n, width ->
-        (Cons (.Box.make ( (Token.Text s, after))),
-         Int.succ n,
-         Int.add width (String.length s))
-    in
-    (* [setter]: the number of tokens after the end of the box or the break
-       after the last element. *)
-    let elements rev_ts acc setter =
-      match (rev_ts, acc) with
-      | [], _ -> acc
-      | Cons * (t, rest), (after, n, width) ->
-        match tokens t after n with
-        | after, m, t_width ->
-          let total = Int.add width t_width in
-          match rest with
-          | [] -> (after, m, total)
-          | Cons * (_, _) ->
-            let break = Token.Break (Int.add t_width 2, setter) in
-            elements rest (Cons (.Box.make ( (break, after))), Int.succ m, Int.succ total) m
-    in
-    let lines rev_lines acc =
-      match rev_lines with
-      | [] -> acc
-      | [l] -> text (String.escaped l) acc
-      | Cons * (l, rest) ->
-        match text "\\n" (text (String.escaped l) acc) with
+        match push_text "\\n" after n width with
         | after, n, width ->
-          lines
-            rest
-            (text "\\" (Cons (.Box.make ( (Token.Newline, after))), Int.succ n, width))
-    in
-    let box offset acc =
-      match acc with
-      | after, m, width ->
-        (Cons (.Box.make ( (Token.Begin (Box.B, offset, width, n), after))), Int.succ m, width)
-    in
-    match t with
-    | Sexp.List [] -> text "()" (after, n, 0)
-    | Sexp.List ts ->
-      let close = text ")" (Cons (.Box.make ( (Token.End, after))), Int.succ n, 0) in
-      box 1 (text "(" (elements (List.rev ts) close n))
-    | Sexp.Atom s ->
+          match
+            push_text
+              "\\"
+              (Cons (.Box.make ((Token.Newline, after))))
+              (Int.succ n)
+              width
+          with
+          | after, n, width -> push_lines rest after n width
+
+  let atom_tokens s after n =
+    match must_escape s with
+    | false -> push_text s after n 0
+    | true ->
       let rev_lines = List.rev (String.split_on_char '\n' s) in
       let one_line =
         match rev_lines with
@@ -204,12 +210,89 @@ module Pretty = struct
         | [""; _] -> true
         | _ -> false
       in
-      match (must_escape s, one_line) with
-      | false, _ -> text s (after, n, 0)
-      | true, true -> text (quote s) (after, n, 0)
-      | true, false ->
-        let close = text "\"" (Cons (.Box.make ( (Token.End, after))), Int.succ n, 0) in
-        box 0 (text " \"" (lines rev_lines close))
+      match one_line with
+      | true -> push_text (quote s) after n 0
+      | false ->
+        match
+          push_text
+            "\""
+            (Cons (.Box.make ((Token.End, after))))
+            (Int.succ n)
+            0
+        with
+        | after, m, width ->
+          match push_lines rev_lines after m width with
+          | after, m, width ->
+            match push_text " \"" after m width with
+            | after, m, width ->
+              (Cons (.Box.make ((Token.Begin (Box.B, 0, width, n), after))),
+               Int.succ m,
+               width)
+
+  (* [t]'s tokens consed onto [after], of [n] tokens, with their number and
+     [t]'s length on one line. A list is a box indented by 1 of its elements,
+     separated by breaks. A multi-line atom is a box of its lines, all but the
+     last ending with a backslash, all but the first starting with [\n].
+     Iterative with an explicit frame stack so arbitrarily deep or wide sexps
+     run in O(1) call stack. *)
+  let tokens t after n =
+    let loop step frames after n =
+      match step with
+      | Emit item ->
+        (match item with
+         | Sexp.List ts ->
+           (match List.rev ts with
+            | [] ->
+              loop
+                (Done 2)
+                frames
+                (Cons (.Box.make ((Token.Text "()", after))))
+                (Int.succ n)
+            | Cons * (first, rest) ->
+              let close_after =
+                Cons
+                  (.Box.make
+                     ((Token.Text ")", Cons (.Box.make ((Token.End, after))))))
+              in
+              let frame = {rest = rest; width = 1; setter = n; box_known = n} in
+              loop
+                (Emit first)
+                (Cons (.Box.make ((frame, frames))))
+                close_after
+                (Int.add n 2))
+         | Sexp.Atom s ->
+           match atom_tokens s after n with
+           | after, m, w -> loop (Done w) frames after m)
+      | Done t_width ->
+        match frames with
+        | [] -> (after, n, t_width)
+        | Cons * (f, outer) ->
+          let total = Int.add f.width t_width in
+          match f.rest with
+          | [] ->
+            let w = Int.succ total in
+            let with_open = Cons (.Box.make ((Token.Text "(", after))) in
+            let with_box =
+              Cons
+                (.Box.make
+                   ((Token.Begin (Box.B, 1, w, f.box_known), with_open)))
+            in
+            loop (Done w) outer with_box (Int.add n 2)
+          | Cons * (next_elt, more_rest) ->
+            let break = Token.Break (Int.add t_width 2, f.setter) in
+            let frame = {
+              rest = more_rest;
+              width = Int.succ total;
+              setter = n;
+              box_known = f.box_known;
+            } in
+            loop
+              (Emit next_elt)
+              (Cons (.Box.make ((frame, outer))))
+              (Cons (.Box.make ((break, after))))
+              (Int.succ n)
+    in
+    loop (Emit t) [] after n
 
   (* [Format]'s [format_pp_token]. *)
   let format (st : State.t) token size =
