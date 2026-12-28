@@ -18,10 +18,27 @@ let concat sep parts = Prim.String.concat sep parts
 
 (* [init n f] is [f 0], ..., [f (n - 1)], calling [f] in that order; empty if
    [n] is not positive. *)
-let init n f = concat "" (List.init n (fun i -> of_char (f i)))
+let init n f =
+  match Int.le n 0 with
+  | true -> ""
+  | false ->
+    let a = Array.make n (Char.of_code_exn 0) in
+    let loop i =
+      match Int.lt i n with
+      | true ->
+        a.[i] <- f i;
+        loop (Int.succ i)
+      | false -> Prim.String.of_char_array a 0 n
+    in
+    loop 0 [@nontail]
 
 (* [n] copies of [c]; empty if [n] is not positive. *)
-let make n c = init n (fun _ -> c)
+let make n c =
+  match Int.le n 0 with
+  | true -> ""
+  | false ->
+    let a = Array.make n c in
+    Prim.String.of_char_array a 0 n
 
 let to_list s =
   let loop i acc =
@@ -31,7 +48,20 @@ let to_list s =
   in
   loop (Int.pred (length s)) []
 
-let of_list chars = concat "" (List.map of_char chars)
+let of_list chars =
+  let n = List.length chars in
+  match Int.equal n 0 with
+  | true -> ""
+  | false ->
+    let a = Array.make n (Char.of_code_exn 0) in
+    let loop i l =
+      match l with
+      | [] -> Prim.String.of_char_array a 0 n
+      | Cons * (c, rest) ->
+        a.[i] <- c;
+        loop (Int.succ i) rest
+    in
+    loop 0 chars [@nontail]
 
 let fold_left f acc s =
   Internal.fold_range (fun acc i -> f acc (get s i)) acc 0 (length s) [@nontail]
@@ -191,16 +221,22 @@ let escaped s =
   in
   (* [parts] in reverse, then the plain characters from [start] to [i]. *)
   let loop start i parts =
-    let plain_part _ = sub s start (Int.sub i start) in
     match Int.lt i (length s) with
-    | false -> concat "" (List.rev (Cons (Box.make ( (plain_part (), parts)))))
+    | false ->
+      let tail = sub s start (Int.sub i start) in
+      (match parts with
+       | [] -> tail
+       | Cons * (_, _) -> concat "" (List.rev (Cons (Box.make ((tail, parts))))))
     | true ->
       let c = get s i in
       match plain c with
       | true -> loop start (Int.succ i) parts
       | false ->
         let escaped =
-          Cons (Box.make ( (Internal.escape_char c, Cons (Box.make ( (plain_part (), parts))))))
+          Cons
+            (Box.make
+               ((Internal.escape_char c,
+                 Cons (Box.make ((sub s start (Int.sub i start), parts))))))
         in
         loop (Int.succ i) (Int.succ i) escaped
   in

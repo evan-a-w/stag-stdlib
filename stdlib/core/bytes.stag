@@ -7,8 +7,8 @@ let set t i c = t.data.[i] <- c
 let make n c = {data = Array.make n c}
 let create n = make n (Char.of_code_exn 0)
 let init n f = {data = Array.init n f}
-let of_string s = init (String.length s) (String.get s)
-let to_string t = String.init (length t) (get t)
+let of_string s = {data = Prim.String.to_char_array s}
+let to_string t = Prim.String.of_char_array t.data 0 (length t)
 let copy t = {data = Array.copy t.data}
 
 module Internal = struct
@@ -20,7 +20,13 @@ end
 
 let sub t pos len =
   Internal.check t pos len;
-  init len (fun i -> get t (Int.add pos i))
+  let out = create len in
+  blit t pos out 0 len;
+  out
+
+let sub_string t pos len =
+  Internal.check t pos len;
+  Prim.String.of_char_array t.data pos len
 
 let fill t pos len c =
   Internal.check t pos len;
