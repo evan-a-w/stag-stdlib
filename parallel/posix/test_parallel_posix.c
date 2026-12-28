@@ -372,6 +372,8 @@ int main(void) {
     assert(parallel_worker_recv_any_buf(ids, INT64_MAX, rx, &out_id, &out_kind, &out_status) == 0);
     assert(out_id == wh && out_kind == 0);
     assert(parallel_worker_close(wh, &out_status) == 0 && out_status == 0);
+    /* Already-closed / unknown worker handle returns missing (-1 -> Ownership_lost). */
+    assert(parallel_worker_close(wh, &out_status) == -1);
   }
 
   /* 12. Regression [MEDIUM #1]: Verify process-wide SIGPIPE handler was NEVER mutated. */
@@ -381,11 +383,21 @@ int main(void) {
     assert(sigpipe_after.sa_handler == sigpipe_before.sa_handler);
   }
 
+  /* 13. Regression [LOW]: parallel_pid_alive rejects pid <= 0 and pid > INT32_MAX
+     (preventing 4294967296 from narrowing to pid_t 0 and probing the process group). */
+  {
+    assert(parallel_pid_alive(0) == 0);
+    assert(parallel_pid_alive(-1) == 0);
+    assert(parallel_pid_alive((int64_t)1 << 32) == 0);
+    assert(parallel_pid_alive((int64_t)INT32_MAX + 1) == 0);
+    assert(parallel_pid_alive(parallel_pid()) == 1);
+  }
+
   parallel_buf_free(tx);
   parallel_buf_free(rx);
   parallel_buf_free(ids);
 
-  /* 13. Verify zero un-reaped zombie children */
+  /* 14. Verify zero un-reaped zombie children */
   assert(waitpid(-1, NULL, WNOHANG) < 0 && errno == ECHILD);
 
   for (size_t i = 0; i < used; i++) free(allocated[i]);

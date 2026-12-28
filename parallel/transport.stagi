@@ -36,6 +36,8 @@ val main : string -> handler -> (unit -> unit) -> unit
 val create : int -> string -> handler -> raw_pool
 val create_inline : handler -> raw_pool
 val close : raw_pool -> unit
+val set_target_workers : raw_pool -> int -> unit
+val worker_count : raw_pool -> int
 val acquire_buf : raw_pool -> buf
 val release_buf : raw_pool -> buf -> unit
 val submit_buf : raw_pool -> buf -> job_id

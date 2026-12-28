@@ -37,6 +37,17 @@ export const parallel_cpu_count = () =>
   BigInt(Math.max(1, typeof availableParallelism === 'function' ? availableParallelism() : cpus().length))
 
 export const parallel_pid = () => BigInt(process.pid)
+const MAX_PID = 0x7fffffff
+export function parallel_pid_alive(pid) {
+  const p = Number(pid)
+  if (!Number.isSafeInteger(p) || p <= 0 || p > MAX_PID) return false
+  try {
+    process.kill(p, 0)
+    return true
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM')
+  }
+}
 export const parallel_monotonic_ns = () => process.hrtime.bigint()
 export const parallel_worker_id = id => id
 
@@ -689,8 +700,10 @@ Atomics.notify(ctrl, 2, 1);
 `
 
 let nextWorkerId = 1
+let coordinatorGen = 0
 let coordinatorState = null
 let activeWorkers = 0
+const liveWorkerGens = new Map()
 
 // Cooperative/best-effort coordinator teardown: async I/O keeps the coordinator
 // responsive in normal operation so `{ op: 'abort' }` can kill and reap live
@@ -698,8 +711,11 @@ let activeWorkers = 0
 // cannot run JS cleanup handlers inside a wedged worker thread.
 function resetDeadCoordinator(st) {
   if (!st) return
-  if (coordinatorState === st) coordinatorState = null
-  activeWorkers = 0
+  if (coordinatorState === st) {
+    coordinatorState = null
+    activeWorkers = 0
+    liveWorkerGens.clear()
+  }
   if (Atomics.load(st.ctrl, 1) === 0) {
     try {
       st.port.postMessage({ op: 'abort' })
@@ -722,7 +738,7 @@ function ensureCoordinator() {
   })
   worker.unref()
   port1.unref()
-  const st = { worker, port: port1, ctrl, stopping: false }
+  const st = { worker, port: port1, ctrl, stopping: false, gen: ++coordinatorGen }
   worker.on('error', () => {
     Atomics.store(ctrl, 1, 1)
     Atomics.add(ctrl, 0, 1)
@@ -792,6 +808,7 @@ function coordCall(cmd) {
 function maybeStopCoordinator() {
   if (activeWorkers <= 0 && coordinatorState) {
     activeWorkers = 0
+    liveWorkerGens.clear()
     const st = coordinatorState
     st.stopping = true
     try {
@@ -833,6 +850,7 @@ export function parallel_spawn_worker(args, extraEnv) {
       maybeStopCoordinator()
       throw Error(res.error)
     }
+    liveWorkerGens.set(res.id, coordinatorState.gen)
     activeWorkers++
     return BigInt(res.id)
   })
@@ -853,12 +871,36 @@ export function parallel_worker_recv_any_buf(idsBuf, timeoutMs, dstBuf) {
     if (idsBuf.len % 8 !== 0) throw Error('EINVAL')
     const count = idsBuf.len / 8
     if (count === 0) return { $tag: 'None' }
-    if (!coordinatorState) throw Error('EINVAL')
     const ids = []
     for (let i = 0; i < count; i++) {
       ids.push(Number(idsBuf.data.readBigInt64LE(i * 8)))
     }
-    const res = coordCall({ op: 'worker_recv_any', ids, timeoutMs: clampTimeoutMs(timeoutMs) })
+    // Check per-worker ownership before messaging the coordinator so a stale handle
+    // from a reset/superseded coordinator reports Recv_lost for that specific ID
+    // without rejecting healthy siblings from the current coordinator.
+    const curGen = coordinatorState ? coordinatorState.gen : -1
+    for (const id of ids) {
+      if (liveWorkerGens.get(id) !== curGen) {
+        liveWorkerGens.delete(id)
+        return {
+          $tag: 'Some',
+          _0: [BigInt(id), { $tag: 'Recv_lost', _0: encode('Worker coordinator reset') }],
+        }
+      }
+    }
+    let res
+    try {
+      res = coordCall({ op: 'worker_recv_any', ids, timeoutMs: clampTimeoutMs(timeoutMs) })
+    } catch (error) {
+      const afterGen = coordinatorState ? coordinatorState.gen : -1
+      if (afterGen !== curGen) {
+        return {
+          $tag: 'Some',
+          _0: [BigInt(ids[0]), { $tag: 'Recv_lost', _0: encode(error.code ?? error.message) }],
+        }
+      }
+      throw error
+    }
     if (!res.ok) throw Error(res.error)
     if (!res.found) return { $tag: 'None' }
     const wid = BigInt(res.id)
@@ -870,22 +912,45 @@ export function parallel_worker_recv_any_buf(idsBuf, timeoutMs, dstBuf) {
         dstBuf.data.set(res.payload, 0)
         dstBuf.len = len
       }
-      return { $tag: 'Some', _0: [wid, { $tag: 'Ok', _0: undefined }] }
+      return { $tag: 'Some', _0: [wid, { $tag: 'Recv_message' }] }
     }
-    return { $tag: 'Some', _0: [wid, { $tag: 'Error', _0: toStagOutcome(res.outcome) }] }
+    return { $tag: 'Some', _0: [wid, { $tag: 'Recv_exited', _0: toStagOutcome(res.outcome) }] }
   })
 }
 
-export function parallel_worker_close(id) {
-  return attempt(() => {
-    if (!coordinatorState) throw Error('EINVAL')
-    const numId = Number(id)
-    const res = coordCall({ op: 'worker_close', id: numId })
-    if (!res.ok) throw Error(res.error)
+function closeWorkerImpl(id, graceMs, killDelayMs) {
+  const numId = Number(id)
+  if (!coordinatorState || liveWorkerGens.get(numId) !== coordinatorState.gen) {
+    return { $tag: 'Ownership_lost', _0: encode('Worker handle belongs to a closed or reset coordinator') }
+  }
+  try {
+    const cmd = graceMs === undefined
+      ? { op: 'worker_close', id: numId }
+      : { op: 'worker_close', id: numId, graceMs, killDelayMs }
+    const res = coordCall(cmd)
+    if (!res.ok) {
+      if (res.error === 'EINVAL') {
+        liveWorkerGens.delete(numId)
+        return { $tag: 'Ownership_lost', _0: encode('Unknown or already-closed worker handle') }
+      }
+      return { $tag: 'Close_failed', _0: encode(res.error) }
+    }
+    liveWorkerGens.delete(numId)
     activeWorkers--
     maybeStopCoordinator()
-    return toStagOutcome(res.outcome)
-  })
+    return { $tag: 'Closed', _0: toStagOutcome(res.outcome) }
+  } catch (error) {
+    const msg = encode(error.code ?? error.message)
+    if (!coordinatorState || liveWorkerGens.get(numId) !== coordinatorState.gen) {
+      liveWorkerGens.delete(numId)
+      return { $tag: 'Ownership_lost', _0: msg }
+    }
+    return { $tag: 'Close_failed', _0: msg }
+  }
+}
+
+export function parallel_worker_close(id) {
+  return closeWorkerImpl(id, undefined, undefined)
 }
 
 export function _testAbortCoordinator() {
@@ -909,6 +974,7 @@ export function _testSpawnWorkerFailAfterSpawn(args, extraEnv, failPidFile) {
       maybeStopCoordinator()
       throw Error(res.error)
     }
+    liveWorkerGens.set(res.id, coordinatorState.gen)
     activeWorkers++
     return BigInt(res.id)
   })
@@ -923,15 +989,11 @@ export function _testFailNextKillEperm(id) {
 }
 
 export function _testWorkerCloseWithGrace(id, graceMs, killDelayMs) {
-  return attempt(() => {
-    if (!coordinatorState) throw Error('EINVAL')
-    const numId = Number(id)
-    const res = coordCall({ op: 'worker_close', id: numId, graceMs, killDelayMs })
-    if (!res.ok) throw Error(res.error)
-    activeWorkers--
-    maybeStopCoordinator()
-    return toStagOutcome(res.outcome)
-  })
+  return closeWorkerImpl(id, graceMs, killDelayMs)
+}
+
+export function _testActiveWorkerCount() {
+  return activeWorkers
 }
 
 const ipcSleepCell = new Int32Array(new SharedArrayBuffer(4))

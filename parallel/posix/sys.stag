@@ -1,10 +1,19 @@
 type worker = int
 type buf = int
 type spawn_outcome = Exited of int | Signaled of int | Timed_out
+type recv_event =
+  | Recv_message
+  | Recv_exited of spawn_outcome
+  | Recv_lost of string
+type close_result =
+  | Closed of spawn_outcome
+  | Ownership_lost of string
+  | Close_failed of string
 
 external raw_error : int -> string = "parallel_error"
 external cpu_count : unit -> int = "parallel_cpu_count" [@@noalloc]
 external pid : unit -> int = "parallel_pid" [@@noalloc]
+external raw_pid_alive : int -> int = "parallel_pid_alive" [@@noalloc]
 external monotonic_ns : unit -> int = "parallel_monotonic_ns" [@@noalloc]
 external raw_env : string -> ptr[string] -> int = "parallel_env"
 external raw_write_stderr : string -> int = "parallel_write_stderr" [@@noalloc]
@@ -40,6 +49,8 @@ module L = Core.List
 module S = Core.String
 
 let worker_id (w : worker) = w
+
+let pid_alive p = Int.equal (raw_pid_alive p) 1
 
 let result status value =
   match status with 0 -> Ok value | n -> Error (raw_error n)
@@ -100,16 +111,17 @@ let worker_recv_any_buf (ids_buf : buf) timeout_ms (dst_buf : buf) =
     | -1 -> Ok None
     | 0 ->
       (match out_kind.* with
-       | 0 -> Ok (Some (out_id.*, Ok ()))
-       | _ -> Ok (Some (out_id.*, Error (decode_outcome out_status.*))))
+       | 0 -> Ok (Some (out_id.*, Recv_message))
+       | _ -> Ok (Some (out_id.*, Recv_exited (decode_outcome out_status.*))))
     | n -> Error (raw_error n)
 
 let worker_close (w : worker) =
   region_
     let out_status = stack_ Ptr.make 0 in
     match raw_worker_close w out_status with
-    | 0 -> Ok (decode_outcome out_status.*)
-    | n -> Error (raw_error n)
+    | 0 -> Closed (decode_outcome out_status.*)
+    | -1 -> Ownership_lost "Unknown or already-closed worker handle"
+    | n -> Close_failed (raw_error n)
 
 let worker_ipc_read_buf (b : buf) =
   match raw_worker_ipc_read_buf b with

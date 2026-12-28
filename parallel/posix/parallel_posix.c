@@ -69,6 +69,12 @@ int64_t parallel_pid(void) {
   return (int64_t)getpid();
 }
 
+int64_t parallel_pid_alive(int64_t pid) {
+  if (pid <= 0 || pid > INT32_MAX) return 0;
+  if (kill((pid_t)pid, 0) == 0) return 1;
+  return errno == EPERM ? 1 : 0;
+}
+
 int64_t parallel_monotonic_ns(void) {
   struct timespec ts;
   if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0) return -1;
@@ -1147,7 +1153,7 @@ done:
 
 int64_t parallel_worker_close(int64_t id, int64_t *out_status) {
   size_t idx;
-  if (!find_ipc_worker(id, &idx)) return EINVAL;
+  if (!find_ipc_worker(id, &idx)) return missing;
   struct ipc_worker *w = &ipc_workers[idx];
   close_fd(&w->write_fd);
   close_fd(&w->read_fd);
@@ -1175,6 +1181,9 @@ int64_t parallel_worker_close(int64_t id, int64_t *out_status) {
       w->reaped = 1;
       w->outcome = WIFSIGNALED(status) ? -WTERMSIG(status) : WEXITSTATUS(status);
     }
+  }
+  if (!w->reaped) {
+    return err ? err : EIO;
   }
   *out_status = w->outcome;
   free(w->body_buf);

@@ -12,6 +12,10 @@ const ok = r => {
   if (r.$tag !== 'Ok') assert.fail(`expected Ok, got ${r.$tag}: ${r._0}`)
   return r._0
 }
+const closed = r => {
+  if (r.$tag !== 'Closed') assert.fail(`expected Closed, got ${r.$tag}: ${r._0}`)
+  return r._0
+}
 
 if (process.env.STAG_TEST_WORKER === '1') {
   if (process.env.STAG_TEST_PID_FILE) {
@@ -105,7 +109,7 @@ P.parallel_buf_write_i64le(ids, P.parallel_worker_id(w1))
 const envRes = ok(P.parallel_worker_recv_any_buf(ids, 5000n, rx))
 assert.equal(envRes.$tag, 'Some')
 assert.equal(envRes._0[0], w1)
-assert.equal(envRes._0[1].$tag, 'Ok')
+assert.equal(envRes._0[1].$tag, 'Recv_message')
 assert.equal(P.parallel_buf_to_string(rx), 'env_one')
 
 // Empty frame
@@ -116,7 +120,7 @@ P.parallel_buf_write_i64le(ids, P.parallel_worker_id(w2))
 const emptyRes = ok(P.parallel_worker_recv_any_buf(ids, 5000n, rx))
 assert.equal(emptyRes.$tag, 'Some')
 assert.equal(emptyRes._0[0], w2)
-assert.equal(emptyRes._0[1].$tag, 'Ok')
+assert.equal(emptyRes._0[1].$tag, 'Recv_message')
 assert.equal(P.parallel_buf_len(rx), 0n)
 
 // Concurrent 1.5 MiB payloads across both workers
@@ -134,7 +138,7 @@ for (let k = 0; k < 2; k++) {
   if (!got2) P.parallel_buf_write_i64le(ids, P.parallel_worker_id(w2))
   const r = ok(P.parallel_worker_recv_any_buf(ids, 10000n, rx))
   assert.equal(r.$tag, 'Some')
-  assert.equal(r._0[1].$tag, 'Ok')
+  assert.equal(r._0[1].$tag, 'Recv_message')
   if (r._0[0] === w1) {
     assert.equal(P.parallel_buf_to_string(rx), big1)
     got1 = true
@@ -154,7 +158,7 @@ for (let i = 0n; i < 200n; i++) {
   ok(P.parallel_worker_send_buf(w1, tx))
   const r = ok(P.parallel_worker_recv_any_buf(ids, 5000n, rx))
   assert.equal(r.$tag, 'Some')
-  assert.equal(r._0[1].$tag, 'Ok')
+  assert.equal(r._0[1].$tag, 'Recv_message')
   assert.equal(P.parallel_buf_read_i64le(rx, 0n), i * 7n + 3n)
 }
 
@@ -162,8 +166,8 @@ for (let i = 0n; i < 200n; i++) {
 assert.equal(ok(P.parallel_worker_recv_any_buf(ids, 0n, rx)).$tag, 'None')
 
 // Clean close
-assert.deepEqual(ok(P.parallel_worker_close(w1)), { $tag: 'Exited', _0: 0n })
-assert.deepEqual(ok(P.parallel_worker_close(w2)), { $tag: 'Exited', _0: 0n })
+assert.deepEqual(closed(P.parallel_worker_close(w1)), { $tag: 'Exited', _0: 0n })
+assert.deepEqual(closed(P.parallel_worker_close(w2)), { $tag: 'Exited', _0: 0n })
 
 // 5. Crash (exit 7) + send after death fails cleanly
 {
@@ -175,11 +179,11 @@ assert.deepEqual(ok(P.parallel_worker_close(w2)), { $tag: 'Exited', _0: 0n })
   const r = ok(P.parallel_worker_recv_any_buf(ids, 5000n, rx))
   assert.equal(r.$tag, 'Some')
   assert.equal(r._0[0], wc)
-  assert.equal(r._0[1].$tag, 'Error')
+  assert.equal(r._0[1].$tag, 'Recv_exited')
   assert.deepEqual(r._0[1]._0, { $tag: 'Exited', _0: 7n })
   P.parallel_buf_set_string(tx, 'ping')
   assert.equal(P.parallel_worker_send_buf(wc, tx).$tag, 'Error')
-  assert.deepEqual(ok(P.parallel_worker_close(wc)), { $tag: 'Exited', _0: 7n })
+  assert.deepEqual(closed(P.parallel_worker_close(wc)), { $tag: 'Exited', _0: 7n })
 }
 
 // 6. SIGKILL detection
@@ -192,9 +196,9 @@ assert.deepEqual(ok(P.parallel_worker_close(w2)), { $tag: 'Exited', _0: 0n })
   const r = ok(P.parallel_worker_recv_any_buf(ids, 5000n, rx))
   assert.equal(r.$tag, 'Some')
   assert.equal(r._0[0], wk)
-  assert.equal(r._0[1].$tag, 'Error')
+  assert.equal(r._0[1].$tag, 'Recv_exited')
   assert.equal(r._0[1]._0.$tag, 'Signaled')
-  const closeOut = ok(P.parallel_worker_close(wk))
+  const closeOut = closed(P.parallel_worker_close(wk))
   assert.equal(closeOut.$tag, 'Signaled')
 }
 
@@ -203,15 +207,18 @@ assert.deepEqual(ok(P.parallel_worker_close(w2)), { $tag: 'Exited', _0: 0n })
 // stale handle A fails cleanly while B stays healthy.
 {
   const wa = spawnSelf()
-  assert.deepEqual(ok(P.parallel_worker_close(wa)), { $tag: 'Exited', _0: 0n })
+  assert.deepEqual(closed(P.parallel_worker_close(wa)), { $tag: 'Exited', _0: 0n })
   const wb = spawnSelf()
   assert.notEqual(P.parallel_worker_id(wa), P.parallel_worker_id(wb))
   P.parallel_buf_set_string(tx, 'stale')
   assert.equal(P.parallel_worker_send_buf(wa, tx).$tag, 'Error')
-  assert.equal(P.parallel_worker_close(wa).$tag, 'Error')
+  assert.equal(P.parallel_worker_close(wa).$tag, 'Ownership_lost')
   P.parallel_buf_clear(ids)
   P.parallel_buf_write_i64le(ids, P.parallel_worker_id(wa))
-  assert.equal(P.parallel_worker_recv_any_buf(ids, 0n, rx).$tag, 'Error')
+  const staleRecv = ok(P.parallel_worker_recv_any_buf(ids, 0n, rx))
+  assert.equal(staleRecv.$tag, 'Some')
+  assert.equal(staleRecv._0[0], wa)
+  assert.equal(staleRecv._0[1].$tag, 'Recv_lost')
   // B must still work normally (and also test [MEDIUM #4] huge timeout > 2^31-1 ms!)
   P.parallel_buf_set_string(tx, 'alive-b')
   ok(P.parallel_worker_send_buf(wb, tx))
@@ -220,9 +227,9 @@ assert.deepEqual(ok(P.parallel_worker_close(w2)), { $tag: 'Exited', _0: 0n })
   const rb = ok(P.parallel_worker_recv_any_buf(ids, 1n << 40n, rx))
   assert.equal(rb.$tag, 'Some')
   assert.equal(rb._0[0], wb)
-  assert.equal(rb._0[1].$tag, 'Ok')
+  assert.equal(rb._0[1].$tag, 'Recv_message')
   assert.equal(P.parallel_buf_to_string(rx), 'alive-b')
-  assert.deepEqual(ok(P.parallel_worker_close(wb)), { $tag: 'Exited', _0: 0n })
+  assert.deepEqual(closed(P.parallel_worker_close(wb)), { $tag: 'Exited', _0: 0n })
 }
 
 // 8. Regression [HIGH #2]: Invalid spawn args (empty, NUL byte) fail immediately without hanging.
@@ -241,7 +248,7 @@ assert.deepEqual(ok(P.parallel_worker_close(w2)), { $tag: 'Exited', _0: 0n })
   const res = P.parallel_worker_recv_any_buf(ids, 5000n, rx)
   assert.equal(res.$tag, 'Error')
   assert.equal(res._0, 'EMSGSIZE')
-  ok(P.parallel_worker_close(wbig))
+  closed(P.parallel_worker_close(wbig))
 }
 
 // 10. Regression [HIGH #2]: Repeated short 0ms & 1ms timeouts on a silent live worker must never hang.
@@ -253,7 +260,7 @@ assert.deepEqual(ok(P.parallel_worker_close(w2)), { $tag: 'Exited', _0: 0n })
     assert.equal(ok(P.parallel_worker_recv_any_buf(ids, 0n, rx)).$tag, 'None')
     assert.equal(ok(P.parallel_worker_recv_any_buf(ids, 1n, rx)).$tag, 'None')
   }
-  assert.deepEqual(ok(P.parallel_worker_close(ws)), { $tag: 'Exited', _0: 0n })
+  assert.deepEqual(closed(P.parallel_worker_close(ws)), { $tag: 'Exited', _0: 0n })
 }
 
 // 11. Regression [HIGH #1]: Pre-handler coordinator boot failure must fail cleanly (not hang forever).
@@ -356,23 +363,112 @@ assert.deepEqual(ok(P.parallel_worker_close(w2)), { $tag: 'Exited', _0: 0n })
   }
 }
 
-// 14. Regression [HIGH #3]: Post-spawn signal error (EPERM from child.kill during worker_close)
-// must return a single error without hanging AND retain ownership of the live worker so a
-// subsequent worker_close kills and reaps it cleanly.
+// 14. Regression [HIGH #3] & [MEDIUM]: Post-spawn signal error (EPERM from child.kill during
+// worker_close) must return a single error without hanging, retain ownership AND accurate
+// activeWorker count while EPERM persists across sibling retirement, and drop cleanly to 0
+// once the close retry succeeds.
 {
+  assert.equal(P._testActiveWorkerCount(), 0)
   const wHold = ok(P.parallel_spawn_worker(
     arr([process.execPath, '-e', 'setInterval(() => {}, 1000)']),
     list([])
   ))
+  const wSibling = ok(P.parallel_spawn_worker(
+    arr([process.execPath, selfPath]),
+    list([['STAG_TEST_WORKER', '1']])
+  ))
+  assert.equal(P._testActiveWorkerCount(), 2)
   ok(P._testFailNextKillEperm(wHold))
   const closeErr = P._testWorkerCloseWithGrace(wHold, 20, 20)
-  assert.equal(closeErr.$tag, 'Error')
+  assert.equal(closeErr.$tag, 'Close_failed')
   assert.equal(closeErr._0, 'EPERM')
-  // Live worker must still be owned by coordinator (recv_any returns Ok None, not EINVAL)
+  // Live worker must still be counted and owned by coordinator (recv_any returns Ok None, not EINVAL)
+  assert.equal(P._testActiveWorkerCount(), 2)
   P.parallel_buf_clear(ids)
   P.parallel_buf_write_i64le(ids, P.parallel_worker_id(wHold))
   assert.equal(ok(P.parallel_worker_recv_any_buf(ids, 0n, rx)).$tag, 'None')
-  // Subsequent real close must kill and reap cleanly
-  const closeOk = ok(P._testWorkerCloseWithGrace(wHold, 20, 20))
+  // Retiring the healthy sibling drops count 2 -> 1 while the EPERM worker remains tracked
+  const sibOk = closed(P.parallel_worker_close(wSibling))
+  assert.equal(sibOk.$tag, 'Exited')
+  assert.equal(P._testActiveWorkerCount(), 1)
+  // Subsequent real close retry must kill and reap cleanly, dropping count 1 -> 0
+  const closeOk = closed(P._testWorkerCloseWithGrace(wHold, 20, 20))
   assert.equal(closeOk.$tag, 'Signaled')
+  assert.equal(P._testActiveWorkerCount(), 0)
+}
+
+// 15. Regression [LOW]: parallel_pid_alive rejects pid <= 0 and pid > INT32_MAX
+// (preventing 4294967296 from narrowing to pid_t 0 and probing the process group).
+{
+  assert.equal(P.parallel_pid_alive(0n), false)
+  assert.equal(P.parallel_pid_alive(-1n), false)
+  assert.equal(P.parallel_pid_alive(1n << 32n), false)
+  assert.equal(P.parallel_pid_alive(0x80000000n), false)
+  assert.equal(P.parallel_pid_alive(BigInt(process.pid)), true)
+}
+
+// 16. Regression [MEDIUM #1]: Stale handles from an aborted/reset coordinator return
+// Ownership_lost without touching a newly started coordinator's activeWorker count.
+{
+  const wOld = spawnSelf()
+  assert.equal(P._testActiveWorkerCount(), 1)
+  P._testAbortCoordinator()
+  assert.equal(P._testActiveWorkerCount(), 0)
+  // Closing stale handle when coordinator is down returns Ownership_lost
+  assert.equal(P.parallel_worker_close(wOld).$tag, 'Ownership_lost')
+  // Spawn a fresh worker on a brand-new coordinator generation
+  const wNew = spawnSelf()
+  assert.equal(P._testActiveWorkerCount(), 1)
+  // Closing stale handle from prior generation must still return Ownership_lost
+  // and must NOT decrement activeWorkers of the new generation
+  assert.equal(P.parallel_worker_close(wOld).$tag, 'Ownership_lost')
+  assert.equal(P._testActiveWorkerCount(), 1)
+  P.parallel_buf_set_string(tx, 'after-reset')
+  ok(P.parallel_worker_send_buf(wNew, tx))
+  P.parallel_buf_clear(ids)
+  P.parallel_buf_write_i64le(ids, P.parallel_worker_id(wNew))
+  const rn = ok(P.parallel_worker_recv_any_buf(ids, 5000n, rx))
+  assert.equal(rn.$tag, 'Some')
+  assert.equal(rn._0[0], wNew)
+  assert.equal(rn._0[1].$tag, 'Recv_message')
+  assert.equal(P.parallel_buf_to_string(rx), 'after-reset')
+  assert.deepEqual(closed(P.parallel_worker_close(wNew)), { $tag: 'Exited', _0: 0n })
+  assert.equal(P._testActiveWorkerCount(), 0)
+}
+
+// 17. Regression [MEDIUM]: worker_recv_any_buf reports per-worker Recv_lost for stale
+// handles from an aborted coordinator without rejecting healthy siblings from a new generation.
+{
+  const wBusy = spawnSelf()
+  P.parallel_buf_set_string(tx, 'in-flight-before-abort')
+  ok(P.parallel_worker_send_buf(wBusy, tx))
+  P._testAbortCoordinator()
+  // Polling the lost busy worker reports Recv_lost for wBusy (not EINVAL)
+  P.parallel_buf_clear(ids)
+  P.parallel_buf_write_i64le(ids, P.parallel_worker_id(wBusy))
+  const rLost = ok(P.parallel_worker_recv_any_buf(ids, 5000n, rx))
+  assert.equal(rLost.$tag, 'Some')
+  assert.equal(rLost._0[0], wBusy)
+  assert.equal(rLost._0[1].$tag, 'Recv_lost')
+  // Spawn a healthy worker on a fresh coordinator and poll [wBusy, wFresh] together:
+  // wBusy reports Recv_lost without rejecting wFresh, then wFresh delivers its reply cleanly.
+  const wFresh = spawnSelf()
+  P.parallel_buf_set_string(tx, 'fresh-reply')
+  ok(P.parallel_worker_send_buf(wFresh, tx))
+  P.parallel_buf_clear(ids)
+  P.parallel_buf_write_i64le(ids, P.parallel_worker_id(wBusy))
+  P.parallel_buf_write_i64le(ids, P.parallel_worker_id(wFresh))
+  const rMixed = ok(P.parallel_worker_recv_any_buf(ids, 5000n, rx))
+  assert.equal(rMixed.$tag, 'Some')
+  assert.equal(rMixed._0[0], wBusy)
+  assert.equal(rMixed._0[1].$tag, 'Recv_lost')
+  P.parallel_buf_clear(ids)
+  P.parallel_buf_write_i64le(ids, P.parallel_worker_id(wFresh))
+  const rFresh = ok(P.parallel_worker_recv_any_buf(ids, 5000n, rx))
+  assert.equal(rFresh.$tag, 'Some')
+  assert.equal(rFresh._0[0], wFresh)
+  assert.equal(rFresh._0[1].$tag, 'Recv_message')
+  assert.equal(P.parallel_buf_to_string(rx), 'fresh-reply')
+  assert.deepEqual(closed(P.parallel_worker_close(wFresh)), { $tag: 'Exited', _0: 0n })
+  assert.equal(P._testActiveWorkerCount(), 0)
 }

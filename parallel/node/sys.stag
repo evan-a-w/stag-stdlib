@@ -1,9 +1,18 @@
 type worker
 type buf
 type spawn_outcome = Exited of int | Signaled of int | Timed_out
+type recv_event =
+  | Recv_message
+  | Recv_exited of spawn_outcome
+  | Recv_lost of string
+type close_result =
+  | Closed of spawn_outcome
+  | Ownership_lost of string
+  | Close_failed of string
 
 external cpu_count : unit -> int = "parallel_cpu_count" [@@js]
 external pid : unit -> int = "parallel_pid" [@@js]
+external pid_alive : int -> bool = "parallel_pid_alive" [@@js]
 external monotonic_ns : unit -> int = "parallel_monotonic_ns" [@@js]
 external worker_id : worker -> int = "parallel_worker_id" [@@js]
 external env : string -> option[string] = "parallel_env" [@@js]
@@ -31,7 +40,7 @@ external buf_set_string : buf @ local -> string -> unit = "parallel_buf_set_stri
 
 external spawn_worker : array[string] -> list[string * string] -> result[worker, string] = "parallel_spawn_worker" [@@js]
 external worker_send_buf : worker -> buf -> result[unit, string] = "parallel_worker_send_buf" [@@js]
-external worker_recv_any_buf : buf -> int -> buf -> result[option[worker * result[unit, spawn_outcome]], string] = "parallel_worker_recv_any_buf" [@@js]
-external worker_close : worker -> result[spawn_outcome, string] = "parallel_worker_close" [@@js]
+external worker_recv_any_buf : buf -> int -> buf -> result[option[worker * recv_event], string] = "parallel_worker_recv_any_buf" [@@js]
+external worker_close : worker -> close_result = "parallel_worker_close" [@@js]
 external worker_ipc_read_buf : buf -> result[bool, string] = "parallel_worker_ipc_read_buf" [@@js]
 external worker_ipc_write_buf : buf -> result[unit, string] = "parallel_worker_ipc_write_buf" [@@js]
