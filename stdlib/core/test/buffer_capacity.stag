@@ -1,0 +1,38 @@
+module B = Core.Buffer
+module I = Core.Int
+module S = Core.String
+
+let%expect_test "Internal.ensure_capacity exact boundaries" =
+  let max_len = B.max_length in
+  let check_ok current incoming =
+    match B.Internal.ensure_capacity current incoming with
+    | () -> ()
+    | exception Invalid_argument msg ->
+      print_endline (S.append "UNEXPECTED_ERR: " msg)
+  in
+  let check_overflow current incoming =
+    match B.Internal.ensure_capacity current incoming with
+    | () -> print_endline "UNEXPECTED_OK"
+    | exception Invalid_argument msg ->
+      match S.equal msg "Buffer: maximum length exceeded" with
+      | true -> ()
+      | false -> print_endline (S.append "WRONG_MSG: " msg)
+  in
+  (* Valid boundary cases: current + incoming <= max_length (4_294_967_295). *)
+  check_ok 0 0;
+  check_ok 0 max_len;
+  check_ok max_len 0;
+  check_ok (I.pred max_len) 1;
+  check_ok 2147483648 2147483647;
+  (* Overflow boundary cases: current + incoming > max_length. *)
+  check_overflow 0 (I.succ max_len);
+  check_overflow max_len 1;
+  check_overflow (I.pred max_len) 2;
+  check_overflow 2147483648 2147483648;
+  check_overflow 0 I.max_value;
+  check_overflow 100 I.max_value;
+  check_overflow max_len I.max_value;
+  print_endline "capacity-boundaries-ok";
+  [%expect {|
+    capacity-boundaries-ok
+    |}]
