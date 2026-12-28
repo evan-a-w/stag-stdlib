@@ -1,13 +1,18 @@
 default %apply.Stag.Sig.const_vals
+(* Mutable byte buffer backed by a growable char array, bounded by
+   [max_length] (4,294,967,295 bytes). Operations that would exceed
+   [max_length] raise [Invalid_argument] without mutating the buffer. *)
 type t
+val max_length : int
 val create : unit @ _ -> t
 val length : t @ _ -> int @ _
 val contents : t @ _ -> string
+(* Resets the buffer's length to 0 in O(1) while retaining allocated capacity. *)
 val clear : t @ _[<= writable] -> unit @ _
-val add_string : t @ _[<= writable] -> string @ _[<= global gc] -> unit @ _
+val add_string : t @ _[<= writable] -> string @ _ -> unit @ _
 val add_char : t @ _[<= writable] -> char @ _ -> unit @ _
 val add_substring : t @ _[<= writable] -> string @ _ -> int @ _ -> int @ _ -> unit @ _
-val add_bytes : t @ _[<= writable] -> Bytes.t @ _[<= global] -> unit @ _
+val add_bytes : t @ _[<= writable] -> Bytes.t @ _ -> unit @ _
 val add_buffer : t @ _[<= writable] -> t @ _ -> unit @ _
 implicit module Free : Free with type t = t
 implicit module Copy : Copy with type t = t

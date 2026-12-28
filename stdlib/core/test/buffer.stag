@@ -1,0 +1,371 @@
+module B = Core.Buffer
+module Bytes = Core.Bytes
+module C = Core.Char
+module I = Core.Int
+module S = Core.String
+
+let print_bool b = print_endline (Core.Bool.to_string b)
+
+let hex_of_string s =
+  let digits = "0123456789abcdef" in
+  let out = B.create () in
+  let n = S.length s in
+  let loop i =
+    match I.lt i n with
+    | false -> B.contents out
+    | true ->
+      let code = C.code (S.get s i) in
+      B.add_char out (S.get digits (I.div code 16));
+      B.add_char out (S.get digits (I.rem code 16));
+      loop (I.succ i)
+  in
+  loop 0 [@nontail]
+
+let%expect_test "empty buffer and add_char with binary bytes" =
+  let b = B.create () in
+  print_int (B.length b);
+  print_endline "";
+  print_bool (S.equal (B.contents b) "");
+  print_bool (S.equal (B.contents b) "");
+  B.clear b;
+  print_int (B.length b);
+  print_endline "";
+  B.add_char b (C.of_code_exn 0);
+  B.add_char b 'A';
+  B.add_char b (C.of_code_exn 127);
+  B.add_char b (C.of_code_exn 128);
+  B.add_char b (C.of_code_exn 254);
+  B.add_char b (C.of_code_exn 255);
+  print_int (B.length b);
+  print_endline "";
+  print_endline (hex_of_string (B.contents b));
+  (* All 256 byte values 0..255. *)
+  let all = B.create () in
+  let fill i =
+    match I.lt i 256 with
+    | false -> ()
+    | true ->
+      B.add_char all (C.of_code_exn i);
+      fill (I.succ i)
+  in
+  fill 0 [@nontail];
+  let s = B.contents all in
+  let check i =
+    match I.lt i 256 with
+    | false -> true
+    | true ->
+      match I.equal (C.code (S.get s i)) i with
+      | false -> false
+      | true -> check (I.succ i)
+  in
+  print_int (S.length s);
+  print_endline "";
+  print_bool (check 0);
+  [%expect {|
+    0
+    true
+    true
+    0
+    6
+    00417f80feff
+    256
+    true
+    |}]
+
+let%expect_test "add_string and snapshot immutability" =
+  let b = B.create () in
+  B.add_string b "";
+  print_int (B.length b);
+  print_endline "";
+  B.add_string b "hello";
+  B.add_string b "";
+  B.add_string b " ";
+  B.add_string b "world";
+  let snap = B.contents b in
+  B.add_string b "!";
+  print_endline snap;
+  print_endline (B.contents b);
+  print_int (B.length b);
+  print_endline "";
+  (* Binary bytes inside a string. *)
+  let bin = B.create () in
+  let raw = S.init 4 (fun i ->
+    match i with
+    | 0 -> C.of_code_exn 0
+    | 1 -> C.of_code_exn 128
+    | 2 -> C.of_code_exn 255
+    | _ -> 'z')
+  in
+  B.add_string bin raw;
+  print_endline (hex_of_string (B.contents bin));
+  [%expect {|
+    0
+    hello world
+    hello world!
+    12
+    0080ff7a
+    |}]
+
+let%expect_test "add_substring valid and invalid ranges" =
+  let b = B.create () in
+  B.add_substring b "" 0 0;
+  B.add_substring b "abcdef" 0 0;
+  B.add_substring b "abcdef" 6 0;
+  B.add_substring b "abcdef" 2 3;
+  B.add_substring b "abcdef" 0 2;
+  B.add_substring b "abcdef" 4 2;
+  B.add_substring b "abcdef" 0 6;
+  print_endline (B.contents b);
+  print_int (B.length b);
+  print_endline "";
+  let check_invalid s pos len =
+    let before_len = B.length b in
+    let before = B.contents b in
+    let raised_expected =
+      match B.add_substring b s pos len with
+      | () -> false
+      | exception Invalid_argument msg -> S.equal msg "Buffer.add_substring"
+    in
+    let unchanged =
+      match I.equal (B.length b) before_len with
+      | false -> false
+      | true -> S.equal (B.contents b) before
+    in
+    match (raised_expected, unchanged) with
+    | true, true -> ()
+    | _ -> print_endline "FAIL"
+  in
+  check_invalid "abcd" (-1) 0;
+  check_invalid "abcd" (-1) 1;
+  check_invalid "abcd" 0 (-1);
+  check_invalid "abcd" 2 (-1);
+  check_invalid "abcd" 5 0;
+  check_invalid "abcd" 4 1;
+  check_invalid "abcd" 3 2;
+  check_invalid "abcd" 0 5;
+  check_invalid "abcd" 2 I.max_value;
+  check_invalid "abcd" I.max_value 1;
+  check_invalid "abcd" I.max_value I.max_value;
+  check_invalid "abcd" I.min_value 1;
+  check_invalid "abcd" 0 I.min_value;
+  check_invalid "" 0 1;
+  print_endline "all-invalid-ok";
+  [%expect {|
+    cdeabefabcdef
+    13
+    all-invalid-ok
+    |}]
+
+let%expect_test "add_bytes and source mutation independence" =
+  let b = B.create () in
+  B.add_bytes b (Bytes.create 0);
+  print_int (B.length b);
+  print_endline "";
+  let src = Bytes.of_string "hi" in
+  B.add_bytes b src;
+  Bytes.set src 0 'X';
+  let raw = Bytes.create 3 in
+  Bytes.set raw 0 (C.of_code_exn 0);
+  Bytes.set raw 1 (C.of_code_exn 128);
+  Bytes.set raw 2 (C.of_code_exn 255);
+  B.add_bytes b raw;
+  Bytes.set raw 1 'Y';
+  print_int (B.length b);
+  print_endline "";
+  print_endline (hex_of_string (B.contents b));
+  [%expect {|
+    0
+    5
+    68690080ff
+    |}]
+
+let%expect_test "add_buffer distinct and self-append" =
+  let a = B.create () in
+  let b = B.create () in
+  B.add_buffer a b;
+  print_int (B.length a);
+  print_endline "";
+  B.add_string a "foo";
+  B.add_string b "bar";
+  B.add_buffer a b;
+  B.add_string b "baz";
+  print_endline (B.contents a);
+  print_endline (B.contents b);
+  (* Empty self-append. *)
+  let empty = B.create () in
+  B.add_buffer empty empty;
+  print_int (B.length empty);
+  print_endline "";
+  (* Non-empty self-append across many reallocations: 3 * 2^8 = 768 bytes. *)
+  let s = B.create () in
+  B.add_string s "abc";
+  let double n =
+    match I.equal n 0 with
+    | true -> ()
+    | false ->
+      B.add_buffer s s;
+      double (I.pred n)
+  in
+  double 8 [@nontail];
+  let out = B.contents s in
+  let pat = "abc" in
+  let verify i =
+    match I.lt i (S.length out) with
+    | false -> true
+    | true ->
+      match C.equal (S.get out i) (S.get pat (I.rem i 3)) with
+      | false -> false
+      | true -> verify (I.succ i)
+  in
+  print_int (B.length s);
+  print_endline "";
+  print_bool (verify 0);
+  [%expect {|
+    0
+    foobar
+    barbaz
+    0
+    768
+    true
+    |}]
+
+let%expect_test "clear and reuse" =
+  let b = B.create () in
+  B.add_string b "first-pass";
+  let snap1 = B.contents b in
+  B.clear b;
+  print_int (B.length b);
+  print_endline "";
+  print_bool (S.equal (B.contents b) "");
+  print_endline snap1;
+  B.add_string b "second";
+  B.add_char b '-';
+  B.add_substring b "xxpassyy" 2 4;
+  let snap2 = B.contents b in
+  B.clear b;
+  B.add_string b "third";
+  print_endline snap1;
+  print_endline snap2;
+  print_endline (B.contents b);
+  [%expect {|
+    0
+    true
+    first-pass
+    first-pass
+    second-pass
+    third
+    |}]
+
+let%expect_test "Copy.copy independence" =
+  (* Copy of empty buffer. *)
+  let e1 = B.create () in
+  let e2 = copy e1 in
+  B.add_string e2 "copied";
+  print_int (B.length e1);
+  print_endline "";
+  print_endline (B.contents e2);
+  (* Copy of non-empty buffer. *)
+  let orig = B.create () in
+  B.add_string orig "alpha";
+  let dup = copy orig in
+  B.add_string dup "-dup";
+  B.add_string orig "-orig";
+  print_endline (B.contents orig);
+  print_endline (B.contents dup);
+  B.clear dup;
+  B.add_string dup "fresh";
+  print_endline (B.contents orig);
+  print_endline (B.contents dup);
+  [%expect {|
+    0
+    copied
+    alpha-orig
+    alpha-dup
+    alpha-orig
+    fresh
+    |}]
+
+let%expect_test "large multi-kilobyte append (> 65536 bytes) and O(1) stack" =
+  let size = 66000 in
+  let byte_at i = C.of_code_exn (I.band (I.add (I.mul i 31) 17) 255) in
+  let check_pattern s len =
+    let loop i =
+      match I.lt i len with
+      | false -> true
+      | true ->
+        match C.equal (S.get s i) (byte_at i) with
+        | false -> false
+        | true -> loop (I.succ i)
+    in
+    loop 0 [@nontail]
+  in
+  (* 66,000 add_char calls (> 65536). *)
+  let b1 = B.create () in
+  let fill_chars i =
+    match I.lt i size with
+    | false -> ()
+    | true ->
+      B.add_char b1 (byte_at i);
+      fill_chars (I.succ i)
+  in
+  fill_chars 0 [@nontail];
+  let s1 = B.contents b1 in
+  print_int (S.length s1);
+  print_endline "";
+  print_bool (check_pattern s1 size);
+  (* add_string, add_substring, add_bytes, add_buffer with > 65536 bytes each. *)
+  let sub_pos = 100 in
+  let sub_len = 65800 in
+  let b2 = B.create () in
+  B.add_string b2 s1;
+  B.add_substring b2 s1 sub_pos sub_len;
+  B.add_bytes b2 (Bytes.of_string s1);
+  B.add_buffer b2 b1;
+  let s2 = B.contents b2 in
+  print_int (S.length s2);
+  print_endline "";
+  print_bool (S.equal (S.sub s2 0 size) s1);
+  print_bool (S.equal (S.sub s2 size sub_len) (S.sub s1 sub_pos sub_len));
+  print_bool (S.equal (S.sub s2 (I.add size sub_len) size) s1);
+  print_bool (S.equal (S.sub s2 (I.add (I.mul size 2) sub_len) size) s1);
+  [%expect {|
+    66000
+    true
+    263800
+    true
+    true
+    true
+    true
+    |}]
+
+let%expect_test "max_length, local/read_only modes, and higher-order backwards-compat" =
+  print_int B.max_length;
+  print_endline "";
+  let b = B.create () in
+  let use_local
+      (s : string @ local read_only)
+      (bs : Bytes.t @ local read_only)
+      (src : B.t @ local read_only) =
+    B.add_string b s;
+    B.add_substring b s 0 3;
+    B.add_bytes b bs;
+    B.add_buffer b src
+  in
+  let src = B.create () in
+  B.add_string src "!";
+  use_local "loc-" (Bytes.of_string "bytes") src;
+  let accept_old_add_string
+      (f : B.t @ _[<= writable] -> string @ _[<= global gc] -> unit @ _) =
+    f b "-ho1"
+  in
+  let accept_old_add_bytes
+      (f : B.t @ _[<= writable] -> Bytes.t @ _[<= global] -> unit @ _) =
+    f b (Bytes.of_string "-ho2")
+  in
+  accept_old_add_string B.add_string;
+  accept_old_add_bytes B.add_bytes;
+  print_endline (B.contents b);
+  [%expect {|
+    4294967295
+    loc-locbytes!-ho1-ho2
+    |}]
