@@ -84,6 +84,19 @@ let crash_task = P.task "crash_task" (fun (x : int) ->
 
 let fast_add_task = .~(P.fn .< fun (r : pair_req) -> Int.add (Int.mul r.a 3) r.b >.)
 
+let slow_pid_task = P.task "slow_pid_task" (fun (ms : int) ->
+  let start = P.monotonic_ns () in
+  let target_ns = Int.mul ms 1000000 in
+  let loop (_ : unit) =
+    match Int.lt (Int.sub (P.monotonic_ns ()) start) target_ns with
+    | true -> loop ()
+    | false -> ()
+  in
+  (match Int.gt ms 0, Core.Bool.not (Int.equal (P.pid ()) 0) with
+   | true, true -> loop ()
+   | _ -> ());
+  (P.pid (), Int.add ms 1000))
+
 let flaky_task = P.task "flaky_task" (fun (r : flaky_req) -> Int.add r.value 1)
 
 (* Regression [HIGH #3]: same-pool re-entry during real OS worker submit/await & map_ok. *)
@@ -134,6 +147,169 @@ end
 
 let reentrant_pool_task = P.task "reentrant_pool_task" (fun (req : reentrant_req) ->
   {rr_total = Int.add req.rr_a 100; rr_label = req.rr_label})
+
+(* Regression [HIGH]: re-entrant set_target_workers + await / wait_any / nested map
+   from both Wire encoders and decoders while another map slot is in flight must
+   never livelock. *)
+let shrink_reentry_pool : ptr[option[P.t]] = Ptr.make None
+
+type shrink_reentry_req = {
+  srr_val : int;
+  srr_wait_ms : int;
+  srr_enc_mode : int;
+  srr_enc_target : int;
+  srr_dec_mode : int;
+  srr_dec_target : int;
+}
+
+type shrink_reentry_rep = {
+  srp_total : int;
+  srp_dec_mode : int;
+  srp_dec_target : int;
+}
+
+let await_pair_wait_any (pool : P.t) (p1 : pair_req) (p2 : pair_req) =
+  let h1 = P.submit pool fast_add_task p1 in
+  let h2 = P.submit pool fast_add_task p2 in
+  match P.wait_any pool [h1; h2] with
+  | Some (0, Ok v1) ->
+    (match P.await pool h2 with
+     | Ok v2 -> Int.add v1 v2
+     | Error _ -> raise (Failure "reentrant shrink wait_any second await failed"))
+  | Some (1, Ok v2) ->
+    (match P.await pool h1 with
+     | Ok v1 -> Int.add v1 v2
+     | Error _ -> raise (Failure "reentrant shrink wait_any first await failed"))
+  | _ -> raise (Failure "reentrant shrink wait_any failed")
+
+implicit module Shrink_reentry_req_wire : W.S with type t = shrink_reentry_req = struct
+  type t = shrink_reentry_req
+  let write (w : W.Writer.t @ local) (x : t) =
+    let bonus =
+      match shrink_reentry_pool.*, x.srr_enc_mode with
+      | Some pool, 1 ->
+        P.set_target_workers pool x.srr_enc_target;
+        let a =
+          match P.await pool (P.submit pool fast_add_task {a = x.srr_val; b = 1}) with
+          | Ok v -> v
+          | Error _ -> raise (Failure "reentrant shrink encoder await failed")
+        in
+        let b = await_pair_wait_any pool {a = 2; b = 3} {a = 4; b = 5} in
+        Int.add a b
+      | Some pool, 2 ->
+        P.set_target_workers pool x.srr_enc_target;
+        (match P.map_ok pool fast_add_task [{a = 1; b = 1}; {a = 2; b = 2}; {a = 3; b = 3}] with
+         | Ok xs -> L.fold_left Int.add 0 xs
+         | Error _ -> raise (Failure "reentrant shrink encoder nested map_ok failed"))
+      | _ -> 0
+    in
+    W.Writer.svarint w (Int.add x.srr_val bonus);
+    W.Writer.svarint w x.srr_wait_ms;
+    W.Writer.svarint w x.srr_dec_mode;
+    W.Writer.svarint w x.srr_dec_target
+  let read (r : W.Reader.t @ local) : t =
+    let v = W.Reader.svarint r in
+    let wms = W.Reader.svarint r in
+    let dmode = W.Reader.svarint r in
+    let dtarget = W.Reader.svarint r in
+    {
+      srr_val = v;
+      srr_wait_ms = wms;
+      srr_enc_mode = 0;
+      srr_enc_target = 0;
+      srr_dec_mode = dmode;
+      srr_dec_target = dtarget;
+    }
+end
+
+implicit module Shrink_reentry_rep_wire : W.S with type t = shrink_reentry_rep = struct
+  type t = shrink_reentry_rep
+  let write (w : W.Writer.t @ local) (x : t) =
+    W.Writer.svarint w x.srp_total;
+    W.Writer.svarint w x.srp_dec_mode;
+    W.Writer.svarint w x.srp_dec_target
+  let read (r : W.Reader.t @ local) : t =
+    let total = W.Reader.svarint r in
+    let dmode = W.Reader.svarint r in
+    let dtarget = W.Reader.svarint r in
+    let bonus =
+      match shrink_reentry_pool.*, dmode with
+      | Some pool, 1 ->
+        P.set_target_workers pool dtarget;
+        let a =
+          match P.await pool (P.submit pool fast_add_task {a = 3; b = 1}) with
+          | Ok v -> v
+          | Error _ -> raise (Failure "reentrant shrink decoder await failed")
+        in
+        let b = await_pair_wait_any pool {a = 1; b = 2} {a = 2; b = 1} in
+        Int.add a b
+      | _ -> 0
+    in
+    {srp_total = Int.add total bonus; srp_dec_mode = dmode; srp_dec_target = dtarget}
+end
+
+let shrink_reentry_task = P.task "shrink_reentry_task" (fun (req : shrink_reentry_req) ->
+  (match Int.gt req.srr_wait_ms 0, Core.Bool.not (Int.equal (P.pid ()) 0) with
+   | true, true ->
+     let start = P.monotonic_ns () in
+     let target_ns = Int.mul req.srr_wait_ms 1000000 in
+     let loop (_ : unit) =
+       match Int.lt (Int.sub (P.monotonic_ns ()) start) target_ns with
+       | true -> loop ()
+       | false -> ()
+     in
+     loop ()
+   | _ -> ());
+  {
+    srp_total = Int.add req.srr_val 100;
+    srp_dec_mode = req.srr_dec_mode;
+    srp_dec_target = req.srr_dec_target;
+  })
+
+(* Regression [MEDIUM #2]: bounded encode/decode lag in map when each encoder awaits
+   a slow nested job while earlier fast outer slots complete into [ms.completed]. *)
+let lag_pool_ref : ptr[option[P.t]] = Ptr.make None
+let lag_encoded = Ptr.make 0
+let lag_decoded = Ptr.make 0
+let lag_max = Ptr.make 0
+
+type lag_req = {lr_idx : int; lr_nested_ms : int}
+type lag_rep = {lp_val : int}
+
+implicit module Lag_req_wire : W.S with type t = lag_req = struct
+  type t = lag_req
+  let write (w : W.Writer.t @ local) (x : t) =
+    lag_encoded.* <- Int.add lag_encoded.* 1;
+    let cur_lag = Int.sub lag_encoded.* lag_decoded.* in
+    (match Int.gt cur_lag lag_max.* with
+     | true -> lag_max.* <- cur_lag
+     | false -> ());
+    let bonus =
+      match lag_pool_ref.* with
+      | None -> 0
+      | Some pool ->
+        match P.await pool (P.submit pool slow_pid_task x.lr_nested_ms) with
+        | Ok (_, v) -> v
+        | Error _ -> raise (Failure "lag nested await failed")
+    in
+    W.Writer.svarint w x.lr_idx;
+    W.Writer.svarint w bonus
+  let read (r : W.Reader.t @ local) : t =
+    let idx = W.Reader.svarint r in
+    let bonus = W.Reader.svarint r in
+    {lr_idx = idx; lr_nested_ms = bonus}
+end
+
+implicit module Lag_rep_wire : W.S with type t = lag_rep = struct
+  type t = lag_rep
+  let write (w : W.Writer.t @ local) (x : t) = W.Writer.svarint w x.lp_val
+  let read (r : W.Reader.t @ local) : t =
+    lag_decoded.* <- Int.add lag_decoded.* 1;
+    {lp_val = W.Reader.svarint r}
+end
+
+let lag_task = P.task "lag_task" (fun (req : lag_req) ->
+  {lp_val = Int.add req.lr_idx req.lr_nested_ms})
 
 (* Regression [HIGH]: 1-worker pool where custom Wire encoder submits a nested side job
    without awaiting it must encode each slot strictly once (no infinite re-encode loop). *)
@@ -405,6 +581,322 @@ let run_suite (_ : unit) =
   in
   assert_true "with_pool cleaned up after uncaught map encoder throw" map_abort_threw;
 
+  (* 10. Dynamic worker retirement and respawning (set_target_workers / worker_count) *)
+  let leaked_os_pool : ptr[option[P.t]] = Ptr.make None in
+  P.with_pool 3 (fun pool ->
+    leaked_os_pool.* <- Some pool;
+    let expect_workers n = match is_os_backend with true -> n | false -> 0 in
+    let wait_ms n = match is_os_backend with true -> n | false -> 0 in
+
+    assert_true "initial 3-worker pool count" (Int.equal (P.worker_count pool) (expect_workers 3));
+
+    (* Negative target rejected. *)
+    let neg_rejected =
+      match P.set_target_workers pool (-1) with
+      | () -> false
+      | exception Invalid_argument _ -> true
+    in
+    assert_true "negative set_target_workers rejected" neg_rejected;
+
+    (* Capture all 3 distinct worker OS PIDs with 3 concurrent slow tasks. *)
+    let warm_ms = wait_ms 80 in
+    let warm_res =
+      match P.map_ok pool slow_pid_task [warm_ms; warm_ms; warm_ms] with
+      | Ok rs -> rs
+      | Error e -> raise (Failure (S.append "dynamic warm map_ok failed: " (show_err e)))
+    in
+    let initial_pids = L.dedup Int.compare (L.map (fun pair -> match pair with wp, _ -> wp) warm_res) in
+    (match is_os_backend with
+     | false -> ()
+     | true ->
+       assert_true "3 distinct initial worker PIDs" (Int.equal (L.length initial_pids) 3);
+       assert_true "all initial worker PIDs are child PIDs"
+         (L.for_all (fun wp -> Core.Bool.not (Int.equal wp parent_pid)) initial_pids);
+       assert_true "all 3 initial worker PIDs alive" (L.for_all Parallel.Sys.pid_alive initial_pids));
+
+    (* Keep 1 worker busy with a slow task while 2 are idle; shrink target to 1 immediately. *)
+    let slow1_ms = wait_ms 300 in
+    let h_slow1 = P.submit pool slow_pid_task slow1_ms in
+    P.set_target_workers pool 1;
+    assert_true "worker_count drops 3 -> 1 immediately while 1 worker busy"
+      (Int.equal (P.worker_count pool) (expect_workers 1));
+    let surviving_pid = Ptr.make 0 in
+    (match is_os_backend with
+     | false -> ()
+     | true ->
+       let alive_pids = L.filter Parallel.Sys.pid_alive initial_pids in
+       let dead_pids = L.filter (fun wp -> Core.Bool.not (Parallel.Sys.pid_alive wp)) initial_pids in
+       assert_true "exactly 2 retired idle worker PIDs exited immediately"
+         (Int.equal (L.length dead_pids) 2);
+       assert_true "exactly 1 busy worker PID still alive"
+         (Int.equal (L.length alive_pids) 1);
+       surviving_pid.* <- L.nth_exn alive_pids 0);
+    (match P.await pool h_slow1 with
+     | Ok (wp, v) ->
+       assert_true "slow1 exact result" (Int.equal v (Int.add slow1_ms 1000));
+       (match is_os_backend with
+        | false -> ()
+        | true ->
+          assert_true "slow1 ran on the surviving busy worker PID" (Int.equal wp surviving_pid.*);
+          assert_true "surviving worker stays alive at target 1" (Parallel.Sys.pid_alive wp));
+       assert_true "worker_count stays 1 after slow1"
+         (Int.equal (P.worker_count pool) (expect_workers 1))
+     | Error e -> raise (Failure (S.append "slow1 failed: " (show_err e))));
+
+    (* Lower target to 0 while 1 worker is busy: busy worker completes cleanly then retires. *)
+    let slow2_ms = wait_ms 200 in
+    let h_slow2 = P.submit pool slow_pid_task slow2_ms in
+    P.set_target_workers pool 0;
+    assert_true "busy worker not disrupted by set_target_workers 0"
+      (Int.equal (P.worker_count pool) (expect_workers 1));
+    (match is_os_backend with
+     | false -> ()
+     | true ->
+       assert_true "busy worker PID still alive before await" (Parallel.Sys.pid_alive surviving_pid.*));
+    (match P.await pool h_slow2 with
+     | Ok (wp, v) ->
+       assert_true "slow2 exact result" (Int.equal v (Int.add slow2_ms 1000));
+       assert_true "worker_count drops to 0 after busy worker completes"
+         (Int.equal (P.worker_count pool) 0);
+       (match is_os_backend with
+        | false -> ()
+        | true ->
+          assert_true "slow2 ran on surviving worker" (Int.equal wp surviving_pid.*);
+          assert_true "retired busy worker PID exited cleanly"
+            (Core.Bool.not (Parallel.Sys.pid_alive wp)))
+     | Error e -> raise (Failure (S.append "slow2 failed: " (show_err e))));
+
+    (* Submitting a job while target_workers = 0 must not deadlock and must retire worker back to 0. *)
+    let zero_ms = wait_ms 30 in
+    let h_zero = P.submit pool slow_pid_task zero_ms in
+    (match P.await pool h_zero with
+     | Ok (tmp_pid, v) ->
+       assert_true "submit at target 0 exact result" (Int.equal v (Int.add zero_ms 1000));
+       assert_true "worker_count returns to 0 after submit at target 0"
+         (Int.equal (P.worker_count pool) 0);
+       (match is_os_backend with
+        | false -> ()
+        | true ->
+          assert_true "temporary worker ran in child process"
+            (Core.Bool.not (Int.equal tmp_pid parent_pid));
+          assert_true "temporary worker PID exited cleanly"
+            (Core.Bool.not (Parallel.Sys.pid_alive tmp_pid)))
+     | Error e -> raise (Failure (S.append "submit at target 0 failed: " (show_err e))));
+
+    (* Two jobs submitted while target_workers = 0 share a single temporary worker and retire to 0. *)
+    let z2_ms = wait_ms 40 in
+    let h_za = P.submit pool slow_pid_task z2_ms in
+    let h_zb = P.submit pool slow_pid_task z2_ms in
+    assert_true "target 0 caps concurrent temporary workers at 1"
+      (Int.equal (P.worker_count pool) (expect_workers 1));
+    let z2_pids =
+      match P.wait_any pool [h_za; h_zb] with
+      | Some (0, Ok (pa, va)) ->
+        assert_true "target 0 queued job a value" (Int.equal va (Int.add z2_ms 1000));
+        (match P.await pool h_zb with
+         | Ok (pb, vb) ->
+           assert_true "target 0 queued job b value" (Int.equal vb (Int.add z2_ms 1000));
+           (pa, pb)
+         | Error e -> raise (Failure (S.append "target 0 await b failed: " (show_err e))))
+      | Some (1, Ok (pb, vb)) ->
+        assert_true "target 0 queued job b value" (Int.equal vb (Int.add z2_ms 1000));
+        (match P.await pool h_za with
+         | Ok (pa, va) ->
+           assert_true "target 0 queued job a value" (Int.equal va (Int.add z2_ms 1000));
+           (pa, pb)
+         | Error e -> raise (Failure (S.append "target 0 await a failed: " (show_err e))))
+      | _ -> raise (Failure "target 0 wait_any failed")
+    in
+    assert_true "worker_count returns to 0 after draining queued jobs at target 0"
+      (Int.equal (P.worker_count pool) 0);
+    (match is_os_backend, z2_pids with
+     | false, _ -> ()
+     | true, (pid_a, pid_b) ->
+       assert_true "both queued jobs at target 0 reused single worker PID" (Int.equal pid_a pid_b);
+       assert_true "reused target 0 worker PID exited cleanly"
+         (Core.Bool.not (Parallel.Sys.pid_alive pid_a)));
+
+    (* map_ok while target_workers = 0 completes cleanly and returns to 0 workers. *)
+    (match P.map_ok pool fast_add_task [{a = 1; b = 2}; {a = 3; b = 4}; {a = 5; b = 6}] with
+     | Ok [5; 13; 21] -> ()
+     | _ -> raise (Failure "map_ok at target 0 mismatch"));
+    assert_true "worker_count is 0 after map_ok at target 0" (Int.equal (P.worker_count pool) 0);
+    (match P.map_ok pool fast_add_task [] with
+     | Ok [] -> ()
+     | _ -> raise (Failure "empty map_ok at target 0 mismatch"));
+    assert_true "worker_count stays 0 after empty map_ok" (Int.equal (P.worker_count pool) 0);
+
+    (* Raise target_workers back up (test clamping > max_workers, then target = 2) and run map_ok. *)
+    P.set_target_workers pool 99;
+    P.set_target_workers pool 2;
+    let grow_ms = wait_ms 80 in
+    let grow_res =
+      match P.map_ok pool slow_pid_task [grow_ms; grow_ms; grow_ms; grow_ms] with
+      | Ok rs -> rs
+      | Error e -> raise (Failure (S.append "map_ok after raising target failed: " (show_err e)))
+    in
+    let grow_vals = L.map (fun pair -> match pair with _, v -> v) grow_res in
+    let exp_v = Int.add grow_ms 1000 in
+    assert_true "map_ok after raising target exact values"
+      (L.equal Int.equal grow_vals [exp_v; exp_v; exp_v; exp_v]);
+    assert_true "worker_count grew to 2 after raising target"
+      (Int.equal (P.worker_count pool) (expect_workers 2));
+    (match is_os_backend with
+     | false -> ()
+     | true ->
+       let grow_pids = L.dedup Int.compare (L.map (fun pair -> match pair with wp, _ -> wp) grow_res) in
+       assert_true "2 distinct fresh worker PIDs spawned" (Int.equal (L.length grow_pids) 2);
+       assert_true "all fresh worker PIDs alive" (L.for_all Parallel.Sys.pid_alive grow_pids));
+
+    (* Worker crash while live_workers > target_workers must not respawn beyond target_workers. *)
+    (match is_os_backend with
+     | false -> ()
+     | true ->
+       P.set_target_workers pool 99;
+       let _ =
+         match P.map_ok pool slow_pid_task [60; 60; 60] with
+         | Ok _ -> ()
+         | Error e -> raise (Failure (S.append "re-grow to 3 failed: " (show_err e)))
+       in
+       assert_true "clamped target 99 caps live workers at max_workers=3"
+         (Int.equal (P.worker_count pool) 3);
+       let hc = P.submit pool crash_task 999 in
+       let hs1 = P.submit pool slow_pid_task 180 in
+       let hs2 = P.submit pool slow_pid_task 180 in
+       P.set_target_workers pool 1;
+       (match P.await pool hc with
+        | Error (P.Worker_exited 7) -> ()
+        | _ -> raise (Failure "crash while shrinking did not return Worker_exited 7"));
+       (match P.await pool hs1, P.await pool hs2 with
+        | Ok (_, 1180), Ok (_, 1180) -> ()
+        | _ -> raise (Failure "slow tasks during shrink+crash failed"));
+       assert_true "worker_count settled at 1 after shrink+crash (no excess respawn)"
+         (Int.equal (P.worker_count pool) 1)));
+
+  (* Closed OS pool rejects set_target_workers and worker_count. *)
+  (match leaked_os_pool.* with
+   | None -> raise (Failure "missing leaked_os_pool")
+   | Some closed ->
+     let closed_set_rejected =
+       match P.set_target_workers closed 1 with
+       | () -> false
+       | exception Invalid_argument _ -> true
+     in
+     let closed_count_rejected =
+       match P.worker_count closed with
+       | _ -> false
+       | exception Invalid_argument _ -> true
+     in
+     assert_true "closed pool rejects set_target_workers" closed_set_rejected;
+     assert_true "closed pool rejects worker_count" closed_count_rejected);
+
+  (* 11. Regression [HIGH]: 2-worker map with re-entrant set_target_workers + await /
+     wait_any / nested map inside encoders and decoders while another slot is in flight. *)
+  P.with_pool 2 (fun pool2 ->
+    let expect_workers n = match is_os_backend with true -> n | false -> 0 in
+    let wait_ms n = match is_os_backend with true -> n | false -> 0 in
+    let warm_two (_ : unit) =
+      P.set_target_workers pool2 2;
+      let wms = wait_ms 50 in
+      match P.map_ok pool2 slow_pid_task [wms; wms] with
+      | Ok _ -> assert_true "reentry pool warmed to 2" (Int.equal (P.worker_count pool2) (expect_workers 2))
+      | Error e -> raise (Failure (S.append "warm_two failed: " (show_err e)))
+    in
+    let totals rs = L.map (fun (r : shrink_reentry_rep) -> r.srp_total) rs in
+    shrink_reentry_pool.* <- Some pool2;
+
+    (* 11a. Encoder shrinks 2 -> 1 + await + wait_any while slot 0 is in flight. *)
+    warm_two ();
+    (match
+       P.map_ok pool2 shrink_reentry_task
+         [{srr_val = 10; srr_wait_ms = wait_ms 120; srr_enc_mode = 0; srr_enc_target = 0; srr_dec_mode = 0; srr_dec_target = 0};
+          {srr_val = 5; srr_wait_ms = 0; srr_enc_mode = 1; srr_enc_target = 1; srr_dec_mode = 0; srr_dec_target = 0}]
+     with
+     | Ok rs ->
+       assert_true "enc shrink->1 + await + wait_any totals" (L.equal Int.equal (totals rs) [110; 147]);
+       assert_true "enc shrink->1 worker_count=1" (Int.equal (P.worker_count pool2) (expect_workers 1))
+     | Error e ->
+       shrink_reentry_pool.* <- None;
+       raise (Failure (S.append "11a failed: " (show_err e))));
+
+    (* 11b. Encoder shrinks 2 -> 0 + await + wait_any while slot 0 is in flight. *)
+    warm_two ();
+    (match
+       P.map_ok pool2 shrink_reentry_task
+         [{srr_val = 10; srr_wait_ms = wait_ms 120; srr_enc_mode = 0; srr_enc_target = 0; srr_dec_mode = 0; srr_dec_target = 0};
+          {srr_val = 5; srr_wait_ms = 0; srr_enc_mode = 1; srr_enc_target = 0; srr_dec_mode = 0; srr_dec_target = 0}]
+     with
+     | Ok rs ->
+       assert_true "enc shrink->0 + await + wait_any totals" (L.equal Int.equal (totals rs) [110; 147]);
+       assert_true "enc shrink->0 worker_count=0" (Int.equal (P.worker_count pool2) 0)
+     | Error e ->
+       shrink_reentry_pool.* <- None;
+       raise (Failure (S.append "11b failed: " (show_err e))));
+
+    (* 11c. Decoder shrinks 2 -> 0 + await + wait_any while slot 1 is still in flight. *)
+    warm_two ();
+    (match
+       P.map_ok pool2 shrink_reentry_task
+         [{srr_val = 7; srr_wait_ms = 0; srr_enc_mode = 0; srr_enc_target = 0; srr_dec_mode = 1; srr_dec_target = 0};
+          {srr_val = 8; srr_wait_ms = wait_ms 150; srr_enc_mode = 0; srr_enc_target = 0; srr_dec_mode = 0; srr_dec_target = 0}]
+     with
+     | Ok rs ->
+       assert_true "dec shrink->0 + await + wait_any totals" (L.equal Int.equal (totals rs) [129; 108]);
+       assert_true "dec shrink->0 worker_count=0" (Int.equal (P.worker_count pool2) 0)
+     | Error e ->
+       shrink_reentry_pool.* <- None;
+       raise (Failure (S.append "11c failed: " (show_err e))));
+
+    (* 11d. Encoder shrinks 2 -> 0 + nested map_ok while outer slot 0 is in flight. *)
+    warm_two ();
+    (match
+       P.map_ok pool2 shrink_reentry_task
+         [{srr_val = 10; srr_wait_ms = wait_ms 120; srr_enc_mode = 0; srr_enc_target = 0; srr_dec_mode = 0; srr_dec_target = 0};
+          {srr_val = 6; srr_wait_ms = 0; srr_enc_mode = 2; srr_enc_target = 0; srr_dec_mode = 0; srr_dec_target = 0}]
+     with
+     | Ok rs ->
+       assert_true "enc shrink->0 + nested map_ok totals" (L.equal Int.equal (totals rs) [110; 130]);
+       assert_true "enc shrink->0 + nested map_ok worker_count=0" (Int.equal (P.worker_count pool2) 0)
+     | Error e ->
+       shrink_reentry_pool.* <- None;
+       raise (Failure (S.append "11d failed: " (show_err e))));
+
+    shrink_reentry_pool.* <- None);
+
+  (* 12. Regression [MEDIUM #2]: 20-slot 2-worker map where each encoder awaits a slow
+     nested job while fast outer slots finish must drain [ms.completed] before admitting
+     more slots, keeping encode/decode lag bounded (<= workers + 1, never growing to N). *)
+  P.with_pool 2 (fun pool2 ->
+    let nested_ms = match is_os_backend with true -> 25 | false -> 0 in
+    let mk_items i acc =
+      match Int.lt i 0 with
+      | true -> acc
+      | false -> mk_items (Int.sub i 1) (Cons (Box.make ({lr_idx = i; lr_nested_ms = nested_ms}, acc)))
+    in
+    let items = mk_items 19 [] in
+    lag_pool_ref.* <- Some pool2;
+    lag_encoded.* <- 0;
+    lag_decoded.* <- 0;
+    lag_max.* <- 0;
+    let res = P.map_ok pool2 lag_task items in
+    lag_pool_ref.* <- None;
+    match res with
+    | Error e -> raise (Failure (S.append "bounded-lag map_ok failed: " (show_err e)))
+    | Ok reps ->
+      assert_true "bounded-lag count = 20" (Int.equal (L.length reps) 20);
+      let exp_bonus = Int.add nested_ms 1000 in
+      let check i rest =
+        match rest with
+        | [] -> ()
+        | Cons *(r, tl) ->
+          assert_true "bounded-lag exact value" (Int.equal r.lp_val (Int.add i exp_bonus));
+          check (Int.add i 1) tl
+      in
+      check 0 reps;
+      assert_true "bounded-lag encoded all 20" (Int.equal lag_encoded.* 20);
+      assert_true "bounded-lag decoded all 20" (Int.equal lag_decoded.* 20);
+      assert_true "bounded-lag max_lag <= 3 (workers + 1)" (Int.le lag_max.* 3));
+
   print_endline "PARALLEL_E2E_OK"
 
 let _ =
@@ -414,8 +906,11 @@ let _ =
   let _ = exn_task in
   let _ = crash_task in
   let _ = fast_add_task in
+  let _ = slow_pid_task in
   let _ = flaky_task in
   let _ = reentrant_pool_task in
+  let _ = shrink_reentry_task in
+  let _ = lag_task in
   let _ = side_map_task in
   (match P.task "big_payload" (fun (x : int) -> x) with
    | _ -> ()

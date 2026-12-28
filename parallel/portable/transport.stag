@@ -153,6 +153,16 @@ let check_open (pool : raw_pool) op =
   | true -> raise (Invalid_argument (S.concat "" ["Parallel.Pool."; op; ": pool is closed"]))
   | false -> ()
 
+let set_target_workers (pool : raw_pool) target =
+  check_open pool "set_target_workers";
+  match Int.lt target 0 with
+  | true -> raise (Invalid_argument "Parallel.Pool.set_target_workers: target must be >= 0")
+  | false -> ()
+
+let worker_count (pool : raw_pool) =
+  check_open pool "worker_count";
+  0
+
 let submit_buf (pool : raw_pool) (tx : buf) =
   check_open pool "submit";
   let id = pool.next_id.* in

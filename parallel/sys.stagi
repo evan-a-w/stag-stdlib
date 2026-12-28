@@ -1,9 +1,18 @@
 type worker
 type buf
 type spawn_outcome = Exited of int | Signaled of int | Timed_out
+type recv_event =
+  | Recv_message
+  | Recv_exited of spawn_outcome
+  | Recv_lost of string
+type close_result =
+  | Closed of spawn_outcome
+  | Ownership_lost of string
+  | Close_failed of string
 
 val cpu_count : unit -> int
 val pid : unit -> int
+val pid_alive : int -> bool
 val monotonic_ns : unit -> int
 val worker_id : worker -> int
 val env : string -> option[string]
@@ -31,7 +40,7 @@ val buf_set_string : buf @ local -> string -> unit
 
 val spawn_worker : array[string] -> list[string * string] -> result[worker, string]
 val worker_send_buf : worker -> buf -> result[unit, string]
-val worker_recv_any_buf : buf -> int -> buf -> result[option[worker * result[unit, spawn_outcome]], string]
-val worker_close : worker -> result[spawn_outcome, string]
+val worker_recv_any_buf : buf -> int -> buf -> result[option[worker * recv_event], string]
+val worker_close : worker -> close_result
 val worker_ipc_read_buf : buf -> result[bool, string]
 val worker_ipc_write_buf : buf -> result[unit, string]

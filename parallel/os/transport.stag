@@ -110,17 +110,40 @@ type send_outcome =
   | No_idle of int
   | Send_failed
 
+type map_state = {
+  id : int;
+  aborted : ptr[bool];
+  unstarted_left : ptr[int];
+  completed : Q.t[int * result[string, error]];
+}
+
+type busy_entry =
+  | Submit_job of int
+  | Map_slot of map_state * int
+
+type recv_step =
+  | Recv_no_busy
+  | Recv_again
+  | Recv_hit of int * result[unit, error]
+
 type worker_pool = {
   argv : array[string];
   extra_env : list[string * string];
+  max_workers : int;
+  target_workers : ptr[int];
   closed : ptr[bool];
   next_id : ptr[int];
+  next_map_id : ptr[int];
+  pending_map_slots : ptr[int];
   buf_pool : array[P.buf];
   dispatch_tx : P.buf;
-  (* Single authoritative registry of every live worker owned by this pool. *)
+  (* Single authoritative registry of every live worker handle owned by this pool
+     (disjoint union of [idle], [busy], and [retiring]). *)
   all_workers : H.t[int, P.worker];
   idle : Q.t[P.worker];
-  busy : H.t[int, P.worker * int];
+  busy : H.t[int, P.worker * busy_entry];
+  (* Workers whose close returned Error; kept in [all_workers] and retried until close succeeds. *)
+  retiring : H.t[int, P.worker];
   queue : Q.t[queued_job];
   pending : H.t[int, unit];
   completed : H.t[int, result[string, error]];
@@ -171,24 +194,67 @@ let close_worker_quiet w =
   let _ = P.worker_close w in
   ()
 
+(* Attempt to close a worker handle that has already been removed from [idle]/[busy].
+   Removes from [all_workers]/[retiring] on [Closed] or [Ownership_lost] (e.g. a
+   superseded/reset coordinator or already-closed slot). Only retryable [Close_failed]
+   errors keep the live handle in [retiring] so capacity stays accurate and close is
+   retried on subsequent pool operations and teardown. *)
 let close_tracked_worker (pool : worker_pool) w =
-  H.remove pool.all_workers (P.worker_id w);
-  close_worker_quiet w
+  let wid = P.worker_id w in
+  match P.worker_close w with
+  | P.Closed _ | P.Ownership_lost _ ->
+    H.remove pool.all_workers wid;
+    H.remove pool.retiring wid
+  | P.Close_failed _ ->
+    H.set pool.retiring wid w
+
+let retry_retiring (pool : worker_pool) =
+  match H.is_empty pool.retiring with
+  | true -> ()
+  | false ->
+    L.iter
+      (fun pair ->
+         match pair with
+         | wid, w ->
+           match P.worker_close w with
+           | P.Closed _ | P.Ownership_lost _ ->
+             H.remove pool.retiring wid;
+             H.remove pool.all_workers wid
+           | P.Close_failed _ -> ())
+      (H.to_list pool.retiring)
 
 let close_workers (pool : worker_pool) =
   match pool.closed.* with
   | true -> ()
   | false ->
     pool.closed.* <- true;
-    L.iter (fun pair -> match pair with _, w -> close_worker_quiet w) (H.to_list pool.all_workers);
-    H.clear pool.all_workers;
+    let close_err = Ptr.make None in
+    L.iter
+      (fun pair ->
+         match pair with
+         | wid, w ->
+           match P.worker_close w with
+           | P.Closed _ | P.Ownership_lost _ ->
+             H.remove pool.all_workers wid;
+             H.remove pool.retiring wid
+           | P.Close_failed msg ->
+             H.set pool.retiring wid w;
+             (match close_err.* with
+              | None -> close_err.* <- Some msg
+              | Some _ -> ()))
+      (H.to_list pool.all_workers);
     Q.clear pool.idle;
     H.clear pool.busy;
     Q.clear pool.queue;
     H.clear pool.pending;
     H.clear pool.completed;
+    pool.pending_map_slots.* <- 0;
     free_all_bufs pool.buf_pool;
-    P.buf_free pool.dispatch_tx
+    P.buf_free pool.dispatch_tx;
+    match close_err.* with
+    | None -> ()
+    | Some msg ->
+      raise (Sys_error (S.append "Parallel.Pool.with_pool: failed to close worker: " msg))
 
 let close_inline (pool : inline_pool) =
   match pool.closed.* with
@@ -251,13 +317,18 @@ let create workers table_sig (h : handler) =
         Workers {
           argv = argv;
           extra_env = extra_env;
+          max_workers = workers;
+          target_workers = Ptr.make workers;
           closed = Ptr.make false;
           next_id = Ptr.make 1;
+          next_map_id = Ptr.make 1;
+          pending_map_slots = Ptr.make 0;
           buf_pool = [|P.buf_create 4096; P.buf_create 4096; P.buf_create 256|];
           dispatch_tx = P.buf_create 4096;
           all_workers = all_workers;
           idle = idle;
           busy = H.create 16;
+          retiring = H.create 8;
           queue = Q.create ();
           pending = H.create 32;
           completed = H.create 32;
@@ -294,6 +365,58 @@ let try_respawn (pool : worker_pool) =
       true
     | Error _ -> false
 
+let has_unstarted_work (pool : worker_pool) =
+  match Q.is_empty pool.queue with
+  | false -> true
+  | true -> Int.gt pool.pending_map_slots.* 0
+
+let retention_target_with (pool : worker_pool) force_work =
+  let has_work =
+    match force_work with
+    | true -> true
+    | false -> has_unstarted_work pool
+  in
+  match has_work with
+  | true -> Core.Int.max pool.target_workers.* 1
+  | false -> pool.target_workers.*
+
+let retire_excess_idle (pool : worker_pool) =
+  retry_retiring pool;
+  let target = retention_target_with pool false in
+  let loop (_ : unit) =
+    match Int.gt (H.length pool.all_workers) target with
+    | false -> ()
+    | true ->
+      match Q.dequeue pool.idle with
+      | None -> ()
+      | Some w ->
+        close_tracked_worker pool w;
+        loop ()
+  in
+  loop ()
+
+let release_worker (pool : worker_pool) (w : P.worker) =
+  retry_retiring pool;
+  let target = retention_target_with pool false in
+  match Int.gt (H.length pool.all_workers) target with
+  | true -> close_tracked_worker pool w
+  | false -> Q.enqueue pool.idle w
+
+let maybe_respawn_with (pool : worker_pool) force_work =
+  retry_retiring pool;
+  let target = retention_target_with pool force_work in
+  match Int.lt (H.length pool.all_workers) target with
+  | true -> try_respawn pool
+  | false -> false
+
+let maybe_respawn (pool : worker_pool) = maybe_respawn_with pool false
+let maybe_respawn_for_work (pool : worker_pool) = maybe_respawn_with pool true
+
+let unavailable_workers_reason (pool : worker_pool) =
+  match H.is_empty pool.retiring with
+  | true -> "All workers exited and respawn failed"
+  | false -> "All worker slots occupied by retiring workers that failed to close"
+
 (* Send the bytes in [tx] to an idle worker with a persistent retry budget [attempts_left].
    Decrements [attempts_left] across respawns so a failing job cannot retry indefinitely. *)
 let send_buf_to_idle (pool : worker_pool) job_id (tx : P.buf) attempts_left =
@@ -303,14 +426,16 @@ let send_buf_to_idle (pool : worker_pool) job_id (tx : P.buf) attempts_left =
     | Some w ->
       match P.worker_send_buf w tx with
       | Ok () ->
-        H.set pool.busy (P.worker_id w) (w, job_id);
+        H.set pool.busy (P.worker_id w) (w, Submit_job job_id);
         Sent
       | Error err ->
         close_tracked_worker pool w;
-        let _ = try_respawn pool in
         match Int.gt rem 0 with
-        | true -> loop (Int.sub rem 1)
+        | true ->
+          let _ = maybe_respawn_for_work pool in
+          loop (Int.sub rem 1)
         | false ->
+          let _ = maybe_respawn pool in
           H.set pool.completed job_id
             (Error (Worker_failed (S.append "Failed to send task to worker: " err)));
           Send_failed
@@ -330,68 +455,168 @@ let dispatch_queued (pool : worker_pool) =
           | No_idle rem -> Q.enqueue pool.queue {id = job.id; frame = job.frame; attempts_left = rem});
          loop ())
     | false, true ->
-      (match H.is_empty pool.busy with
-       | true ->
-         (match try_respawn pool with
-          | true -> loop ()
-          | false -> fail_all_queued pool "All workers exited and respawn failed")
-       | false -> ())
+      (match maybe_respawn pool with
+       | true -> loop ()
+       | false ->
+         match H.is_empty pool.busy, Q.is_empty pool.idle with
+         | true, true -> fail_all_queued pool (unavailable_workers_reason pool)
+         | _ -> ())
     | _ -> ()
   in
   loop ()
 
-(* Wait for any busy worker to finish. If its job_id equals [direct_target], leave
-   its reply payload directly inside [rx] (zero string copy!) and return
-   [Some (job_id, Ok () | Error e)]. Otherwise stash in [pool.completed] and return [None]. *)
-let step_for (pool : worker_pool) direct_target (ids_buf : P.buf) (rx : P.buf) =
+let set_target_workers (pool : raw_pool) target =
+  match pool with
+  | Workers wp ->
+    check_open wp "set_target_workers";
+    (match Int.lt target 0 with
+     | true -> raise (Invalid_argument "Parallel.Pool.set_target_workers: target must be >= 0")
+     | false ->
+       let clamped = Core.Int.min target wp.max_workers in
+       wp.target_workers.* <- clamped;
+       retire_excess_idle wp;
+       dispatch_queued wp)
+  | Inline ip ->
+    check_inline_open ip "set_target_workers";
+    (match Int.lt target 0 with
+     | true -> raise (Invalid_argument "Parallel.Pool.set_target_workers: target must be >= 0")
+     | false -> ())
+
+let worker_count (pool : raw_pool) =
+  match pool with
+  | Workers wp ->
+    check_open wp "worker_count";
+    H.length wp.all_workers
+  | Inline ip ->
+    check_inline_open ip "worker_count";
+    0
+
+let find_completed_index (pool : worker_pool) ids =
+  let loop idx rest =
+    match rest with
+    | [] -> None
+    | Cons *(id, tail) ->
+      match H.find pool.completed id with
+      | Some res -> Some (idx, id, res)
+      | None -> loop (Int.add idx 1) tail
+  in
+  loop 0 ids
+
+let find_id_index target ids =
+  let loop idx rest =
+    match rest with
+    | [] -> -1
+    | Cons *(id, tail) ->
+      match Int.equal id target with
+      | true -> idx
+      | false -> loop (Int.add idx 1) tail
+  in
+  loop 0 ids
+
+(* Unified single-step receive across every busy worker in [pool.busy] (both
+   [Submit_job] and [Map_slot] entries across all nesting levels). When the
+   completed worker matches the caller's direct target ([direct_submit_id],
+   [direct_wait_ids], or [direct_map_id]), leaves its reply bytes directly
+   inside [rx] (zero string copy) and returns [Recv_hit]. Otherwise stashes the
+   reply into the owning completion table/queue and returns [Recv_again]. *)
+let recv_busy_one
+    (pool : worker_pool)
+    (ids_buf : P.buf)
+    (rx : P.buf)
+    (direct_submit_id : int)
+    (direct_wait_ids : list[int])
+    (direct_map_id : int) =
   P.buf_clear ids_buf;
   H.iter (fun wid _ -> P.buf_write_i64le ids_buf wid) pool.busy;
   match Int.equal (P.buf_len ids_buf) 0 with
-  | true ->
-    dispatch_queued pool;
-    None
+  | true -> Recv_no_busy
   | false ->
+    let settle_busy_error w wid err ownership_lost =
+      let drop_worker (_ : unit) =
+        match ownership_lost with
+        | true ->
+          H.remove pool.all_workers wid;
+          H.remove pool.retiring wid
+        | false -> close_tracked_worker pool w
+      in
+      let step =
+        match H.find pool.busy wid with
+        | None ->
+          drop_worker ();
+          Recv_again
+        | Some (_, Submit_job job_id) ->
+          H.remove pool.busy wid;
+          drop_worker ();
+          let _ = maybe_respawn pool in
+          (match Int.equal job_id direct_submit_id with
+           | true -> Recv_hit (job_id, Error err)
+           | false ->
+             let idx = find_id_index job_id direct_wait_ids in
+             match Int.ge idx 0 with
+             | true ->
+               H.remove pool.pending job_id;
+               Recv_hit (idx, Error err)
+             | false ->
+               H.set pool.completed job_id (Error err);
+               Recv_again)
+        | Some (_, Map_slot (ms, slot)) ->
+          H.remove pool.busy wid;
+          drop_worker ();
+          let _ = maybe_respawn pool in
+          (match ms.aborted.* with
+           | true -> Recv_again
+           | false ->
+             match Int.equal ms.id direct_map_id with
+             | true -> Recv_hit (slot, Error err)
+             | false ->
+               Q.enqueue ms.completed (slot, Error err);
+               Recv_again)
+      in
+      dispatch_queued pool;
+      step
+    in
     match P.worker_recv_any_buf ids_buf (-1) rx with
     | Error msg -> raise (Sys_error msg)
-    | Ok None -> None
-    | Ok (Some (w, Ok ())) ->
+    | Ok None -> Recv_again
+    | Ok (Some (w, P.Recv_message)) ->
       let wid = P.worker_id w in
-      let direct =
+      let step =
         match H.find pool.busy wid with
         | None ->
           close_tracked_worker pool w;
-          None
-        | Some (_, job_id) ->
+          Recv_again
+        | Some (_, Submit_job job_id) ->
           H.remove pool.busy wid;
-          Q.enqueue pool.idle w;
-          match Int.equal job_id direct_target with
-          | true -> Some (job_id, Ok ())
-          | false ->
-            H.set pool.completed job_id (Ok (P.buf_to_string rx));
-            None
+          release_worker pool w;
+          (match Int.equal job_id direct_submit_id with
+           | true -> Recv_hit (job_id, Ok ())
+           | false ->
+             let idx = find_id_index job_id direct_wait_ids in
+             match Int.ge idx 0 with
+             | true ->
+               H.remove pool.pending job_id;
+               Recv_hit (idx, Ok ())
+             | false ->
+               H.set pool.completed job_id (Ok (P.buf_to_string rx));
+               Recv_again)
+        | Some (_, Map_slot (ms, slot)) ->
+          H.remove pool.busy wid;
+          release_worker pool w;
+          (match ms.aborted.* with
+           | true -> Recv_again
+           | false ->
+             match Int.equal ms.id direct_map_id with
+             | true -> Recv_hit (slot, Ok ())
+             | false ->
+               Q.enqueue ms.completed (slot, Ok (P.buf_to_string rx));
+               Recv_again)
       in
       dispatch_queued pool;
-      direct
-    | Ok (Some (w, Error outcome)) ->
-      let wid = P.worker_id w in
-      let direct =
-        match H.find pool.busy wid with
-        | None ->
-          close_tracked_worker pool w;
-          None
-        | Some (_, job_id) ->
-          H.remove pool.busy wid;
-          close_tracked_worker pool w;
-          let err = outcome_to_error outcome in
-          let _ = try_respawn pool in
-          match Int.equal job_id direct_target with
-          | true -> Some (job_id, Error err)
-          | false ->
-            H.set pool.completed job_id (Error err);
-            None
-      in
-      dispatch_queued pool;
-      direct
+      step
+    | Ok (Some (w, P.Recv_exited outcome)) ->
+      settle_busy_error w (P.worker_id w) (outcome_to_error outcome) false
+    | Ok (Some (w, P.Recv_lost msg)) ->
+      settle_busy_error w (P.worker_id w) (Worker_failed msg) true
 
 let submit_buf_workers (pool : worker_pool) (tx : P.buf) =
   check_open pool "submit";
@@ -400,7 +625,11 @@ let submit_buf_workers (pool : worker_pool) (tx : P.buf) =
   H.set pool.pending id ();
   let outcome =
     match Q.is_empty pool.queue with
-    | true -> send_buf_to_idle pool id tx 2
+    | true ->
+      (match Q.is_empty pool.idle with
+       | true -> let _ = maybe_respawn_for_work pool in ()
+       | false -> ());
+      send_buf_to_idle pool id tx 2
     | false -> No_idle 2
   in
   (match outcome with
@@ -448,11 +677,18 @@ let await_buf_workers (pool : worker_pool) id (rx : P.buf) =
       match H.find pool.completed id with
       | Some _ -> loop ()
       | None ->
-        match step_for pool id ids_buf rx with
-        | Some (_, res) ->
+        match recv_busy_one pool ids_buf rx id [] (-1) with
+        | Recv_hit (_, res) ->
           H.remove pool.pending id;
           res
-        | None -> loop ()
+        | Recv_again -> loop ()
+        | Recv_no_busy ->
+          dispatch_queued pool;
+          match H.find pool.completed id with
+          | Some _ -> loop ()
+          | None ->
+            H.remove pool.pending id;
+            Error (Worker_failed (unavailable_workers_reason pool))
   in
   match loop () with
   | res -> release_to pool.closed pool.buf_pool ids_buf; res
@@ -469,28 +705,6 @@ let await_buf (pool : raw_pool) id (rx : P.buf) =
       H.remove ip.results id;
       P.buf_set_string rx frame;
       Ok ()
-
-let find_completed_index (pool : worker_pool) ids =
-  let loop idx rest =
-    match rest with
-    | [] -> None
-    | Cons *(id, tail) ->
-      match H.find pool.completed id with
-      | Some res -> Some (idx, id, res)
-      | None -> loop (Int.add idx 1) tail
-  in
-  loop 0 ids
-
-let find_id_index target ids =
-  let loop idx rest =
-    match rest with
-    | [] -> -1
-    | Cons *(id, tail) ->
-      match Int.equal id target with
-      | true -> idx
-      | false -> loop (Int.add idx 1) tail
-  in
-  loop 0 ids
 
 let wait_any_buf_workers (pool : worker_pool) ids (rx : P.buf) =
   check_open pool "wait_any";
@@ -521,54 +735,19 @@ let wait_any_buf_workers (pool : worker_pool) ids (rx : P.buf) =
         match find_completed_index pool ids with
         | Some _ -> loop ()
         | None ->
-          P.buf_clear ids_buf;
-          H.iter (fun wid _ -> P.buf_write_i64le ids_buf wid) pool.busy;
-          match Int.equal (P.buf_len ids_buf) 0 with
-          | true -> loop ()
-          | false ->
-            match P.worker_recv_any_buf ids_buf (-1) rx with
-            | Error msg -> raise (Sys_error msg)
-            | Ok None -> loop ()
-            | Ok (Some (w, Ok ())) ->
-              let wid = P.worker_id w in
-              let found =
-                match H.find pool.busy wid with
-                | None -> close_tracked_worker pool w; None
-                | Some (_, job_id) ->
-                  H.remove pool.busy wid;
-                  Q.enqueue pool.idle w;
-                  let idx = find_id_index job_id ids in
-                  match Int.ge idx 0 with
-                  | true ->
-                    H.remove pool.pending job_id;
-                    Some (idx, Ok ())
-                  | false ->
-                    H.set pool.completed job_id (Ok (P.buf_to_string rx));
-                    None
-              in
-              dispatch_queued pool;
-              (match found with Some x -> Some x | None -> loop ())
-            | Ok (Some (w, Error outcome)) ->
-              let wid = P.worker_id w in
-              let found =
-                match H.find pool.busy wid with
-                | None -> close_tracked_worker pool w; None
-                | Some (_, job_id) ->
-                  H.remove pool.busy wid;
-                  close_tracked_worker pool w;
-                  let err = outcome_to_error outcome in
-                  let _ = try_respawn pool in
-                  let idx = find_id_index job_id ids in
-                  match Int.ge idx 0 with
-                  | true ->
-                    H.remove pool.pending job_id;
-                    Some (idx, Error err)
-                  | false ->
-                    H.set pool.completed job_id (Error err);
-                    None
-              in
-              dispatch_queued pool;
-              (match found with Some x -> Some x | None -> loop ())
+          match recv_busy_one pool ids_buf rx (-1) ids (-1) with
+          | Recv_hit (idx, res) -> Some (idx, res)
+          | Recv_again -> loop ()
+          | Recv_no_busy ->
+            dispatch_queued pool;
+            match find_completed_index pool ids with
+            | Some _ -> loop ()
+            | None ->
+              match ids with
+              | [] -> None
+              | Cons *(first, _) ->
+                H.remove pool.pending first;
+                Some (0, Error (Worker_failed (unavailable_workers_reason pool)))
     in
     match loop () with
     | res -> release_to pool.closed pool.buf_pool ids_buf; res
@@ -594,9 +773,12 @@ let wait_any_buf (pool : raw_pool) ids (rx : P.buf) =
       P.buf_set_string rx frame;
       Some (0, Ok ())
 
-(* Zero-alloc batch map over [n] slots: leases reusable tx/rx/ids buffers from the
-   pool freelist so depth-0 runs allocate nothing while same-pool re-entry from user
-   Wire codecs remains safe. Persists per-slot retry budgets across respawns. *)
+(* Batch map over [n] slots: leases reusable tx/rx/ids buffers from the pool
+   freelist and receives matching replies directly into [rx] without copying
+   them into an intermediate string ([map_state] and [pool.busy] entries use
+   ordinary heap storage). Same-pool re-entry from user Wire codecs (including
+   resizing and nested await/wait_any/map) shares [pool.busy] and never
+   livelocks. Persists per-slot retry budgets across respawns. *)
 let map_buf_workers (pool : worker_pool) n (encode_slot @ local) (decode_slot @ local) =
   check_open pool "map";
   match Int.le n 0 with
@@ -610,35 +792,28 @@ let map_buf_workers (pool : worker_pool) n (encode_slot @ local) (decode_slot @ 
       release_to pool.closed pool.buf_pool rx;
       release_to pool.closed pool.buf_pool ids_buf
     in
+    let mid = pool.next_map_id.* in
+    pool.next_map_id.* <- Int.add mid 1;
+    let ms : map_state = {
+      id = mid;
+      aborted = Ptr.make false;
+      unstarted_left = Ptr.make n;
+      completed = Q.create ();
+    } in
+    pool.pending_map_slots.* <- Int.add pool.pending_map_slots.* n;
     region_
       let next_slot = stack_ Ptr.make 0 in
       let cur_slot_attempts = stack_ Ptr.make 2 in
       let encoded_ready = stack_ Ptr.make false in
       let remaining = stack_ Ptr.make n in
-      let map_workers = stack_ [||] in
-      let map_slots = stack_ [||] in
-      let remove_map_at i =
-        let last = Int.sub (Array.length map_workers) 1 in
-        (match Int.lt i last with
-         | true ->
-           map_workers.[i] <- map_workers.[last];
-           map_slots.[i] <- map_slots.[last]
-         | false -> ());
-        let _ = Array.pop map_workers in
-        let _ = Array.pop map_slots in
-        ()
+      let consume_slot (_ : unit) =
+        ms.unstarted_left.* <- Int.sub ms.unstarted_left.* 1;
+        pool.pending_map_slots.* <- Int.sub pool.pending_map_slots.* 1
       in
-      let find_map_wid wid =
-        let len = Array.length map_workers in
-        let scan i =
-          match Int.lt i len with
-          | false -> -1
-          | true ->
-            match Int.equal (P.worker_id map_workers.[i]) wid with
-            | true -> i
-            | false -> scan (Int.add i 1)
-        in
-        scan 0 [@nontail]
+      let ensure_idle_for_map (_ : unit) =
+        match Q.is_empty pool.idle with
+        | false -> true
+        | true -> maybe_respawn pool
       in
       let send_slot slot =
         let retry (_ : unit) =
@@ -647,143 +822,136 @@ let map_buf_workers (pool : worker_pool) n (encode_slot @ local) (decode_slot @ 
           | Some w ->
             match P.worker_send_buf w tx with
             | Ok () ->
-              Array.push map_workers w;
-              Array.push map_slots slot;
+              H.set pool.busy (P.worker_id w) (w, Map_slot (ms, slot));
+              consume_slot ();
               true
             | Error err ->
               close_tracked_worker pool w;
-              let _ = try_respawn pool in
               match Int.gt cur_slot_attempts.* 0 with
               | true ->
                 cur_slot_attempts.* <- Int.sub cur_slot_attempts.* 1;
+                let _ = ensure_idle_for_map () in
                 retry ()
               | false ->
+                consume_slot ();
+                let _ = maybe_respawn pool in
                 decode_slot slot (Error (Worker_failed (S.append "Failed to send task to worker: " err)));
                 remaining.* <- Int.sub remaining.* 1;
                 true
         in
         retry () [@nontail]
       in
-      let cleanup_inflight_map_workers (_ : unit) =
-        let n_mw = Array.length map_workers in
-        let rec_clean i =
-          match Int.lt i n_mw with
-          | false -> ()
-          | true ->
-            close_tracked_worker pool map_workers.[i];
-            let _ = try_respawn pool in
-            rec_clean (Int.add i 1)
+      let drain_completed (_ : unit) =
+        let rec_drain (_ : unit) =
+          match Q.dequeue ms.completed with
+          | None -> ()
+          | Some (slot, Ok frame) ->
+            P.buf_set_string rx frame;
+            remaining.* <- Int.sub remaining.* 1;
+            decode_slot slot (Ok rx);
+            rec_drain ()
+          | Some (slot, Error err) ->
+            remaining.* <- Int.sub remaining.* 1;
+            decode_slot slot (Error err);
+            rec_drain ()
         in
-        rec_clean 0;
-        Array.clear map_workers;
-        Array.clear map_slots
+        rec_drain () [@nontail]
+      in
+      let cleanup_inflight_map_workers (_ : unit) =
+        ms.aborted.* <- true;
+        let left = ms.unstarted_left.* in
+        (match Int.gt left 0 with
+         | true ->
+           pool.pending_map_slots.* <- Int.sub pool.pending_map_slots.* left;
+           ms.unstarted_left.* <- 0
+         | false -> ());
+        L.iter
+          (fun entry ->
+             match entry with
+             | wid, (w, Map_slot (entry_ms, _)) ->
+               (match Int.equal entry_ms.id ms.id with
+                | true ->
+                  H.remove pool.busy wid;
+                  close_tracked_worker pool w;
+                  let _ = maybe_respawn pool in
+                  ()
+                | false -> ())
+             | _ -> ())
+          (H.to_list pool.busy);
+        Q.clear ms.completed;
+        retire_excess_idle pool;
+        dispatch_queued pool
       in
       let dispatch_slots (_ : unit) =
         let loop (_ : unit) =
-          match Int.lt next_slot.* n, Q.is_empty pool.idle with
-          | true, false ->
-            let slot = next_slot.* in
-            (match encoded_ready.* with
-             | true -> ()
-             | false ->
-               P.buf_clear tx;
-               encode_slot slot tx;
-               encoded_ready.* <- true);
-            (match send_slot slot with
-             | true ->
-               next_slot.* <- Int.add slot 1;
-               cur_slot_attempts.* <- 2;
-               encoded_ready.* <- false;
-               loop ()
-             | false -> ())
-          | _ -> ()
+          drain_completed ();
+          match Int.lt next_slot.* n with
+          | false -> ()
+          | true ->
+            match ensure_idle_for_map () with
+            | false -> ()
+            | true ->
+              let slot = next_slot.* in
+              (match encoded_ready.* with
+               | true -> ()
+               | false ->
+                 P.buf_clear tx;
+                 encode_slot slot tx;
+                 encoded_ready.* <- true);
+              (match send_slot slot with
+               | true ->
+                 next_slot.* <- Int.add slot 1;
+                 cur_slot_attempts.* <- 2;
+                 encoded_ready.* <- false;
+                 loop ()
+               | false -> ())
         in
         loop () [@nontail]
       in
+      let fail_rest reason =
+        let rec_fail (_ : unit) =
+          match Int.lt next_slot.* n with
+          | false -> ()
+          | true ->
+            let s = next_slot.* in
+            next_slot.* <- Int.add s 1;
+            consume_slot ();
+            encoded_ready.* <- false;
+            remaining.* <- Int.sub remaining.* 1;
+            decode_slot s (Error (Worker_failed reason));
+            rec_fail ()
+        in
+        rec_fail () [@nontail]
+      in
       let loop (_ : unit) =
+        drain_completed ();
         match Int.equal remaining.* 0 with
         | true -> ()
         | false ->
           (region_
             dispatch_slots ();
+            drain_completed ();
             match Int.equal remaining.* 0 with
             | true -> ()
             | false ->
-              P.buf_clear ids_buf;
-              let mw_len = Array.length map_workers in
-              let add_mw i =
-                match Int.lt i mw_len with
-                | false -> ()
-                | true ->
-                  P.buf_write_i64le ids_buf (P.worker_id map_workers.[i]);
-                  add_mw (Int.add i 1)
-              in
-              add_mw 0 [@nontail];
-              H.iter (fun wid _ -> P.buf_write_i64le ids_buf wid) pool.busy;
-              match Int.equal (P.buf_len ids_buf) 0 with
-              | true ->
-                (match try_respawn pool with
-                 | true -> ()
-                 | false ->
-                   let fail_rest (_ : unit) =
-                     match Int.lt next_slot.* n with
-                     | false -> ()
-                     | true ->
-                       let s = next_slot.* in
-                       next_slot.* <- Int.add s 1;
-                       encoded_ready.* <- false;
-                       remaining.* <- Int.sub remaining.* 1;
-                       decode_slot s (Error (Worker_failed "All workers exited and respawn failed"));
-                       fail_rest ()
-                   in
-                   fail_rest () [@nontail])
-              | false ->
-                match P.worker_recv_any_buf ids_buf (-1) rx with
-                | Error msg -> raise (Sys_error msg)
-                | Ok None -> ()
-                | Ok (Some (w, Ok ())) ->
-                  let wid = P.worker_id w in
-                  let mi = find_map_wid wid in
-                  (match Int.ge mi 0 with
-                   | true ->
-                     let slot = map_slots.[mi] in
-                     remove_map_at mi;
-                     Q.enqueue pool.idle w;
-                     remaining.* <- Int.sub remaining.* 1;
-                     decode_slot slot (Ok rx)
-                   | false ->
-                     match H.find pool.busy wid with
-                     | None -> close_tracked_worker pool w
-                     | Some (_, job_id) ->
-                       H.remove pool.busy wid;
-                       H.set pool.completed job_id (Ok (P.buf_to_string rx));
-                       Q.enqueue pool.idle w;
-                       dispatch_queued pool)
-                | Ok (Some (w, Error outcome)) ->
-                  let wid = P.worker_id w in
-                  let err = outcome_to_error outcome in
-                  let mi = find_map_wid wid in
-                  (match Int.ge mi 0 with
-                   | true ->
-                     let slot = map_slots.[mi] in
-                     remove_map_at mi;
-                     close_tracked_worker pool w;
-                     let _ = try_respawn pool in
-                     remaining.* <- Int.sub remaining.* 1;
-                     decode_slot slot (Error err)
-                   | false ->
-                     match H.find pool.busy wid with
-                     | None -> close_tracked_worker pool w
-                     | Some (_, job_id) ->
-                       H.remove pool.busy wid;
-                       close_tracked_worker pool w;
-                       H.set pool.completed job_id (Error err);
-                       let _ = try_respawn pool in
-                       dispatch_queued pool));
+              match recv_busy_one pool ids_buf rx (-1) [] ms.id with
+              | Recv_hit (slot, Ok ()) ->
+                remaining.* <- Int.sub remaining.* 1;
+                decode_slot slot (Ok rx)
+              | Recv_hit (slot, Error err) ->
+                remaining.* <- Int.sub remaining.* 1;
+                decode_slot slot (Error err)
+              | Recv_again -> ()
+              | Recv_no_busy ->
+                match ensure_idle_for_map () with
+                | true -> ()
+                | false -> fail_rest (unavailable_workers_reason pool));
           loop ()
       in
       match loop () with
-      | () -> release_leased ()
+      | () ->
+        dispatch_queued pool;
+        release_leased ()
       | exception e ->
         cleanup_inflight_map_workers ();
         release_leased ();

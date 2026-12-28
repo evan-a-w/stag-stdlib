@@ -22,6 +22,27 @@ val pid : unit -> int
 val monotonic_ns : unit -> int
 val with_pool : int -> (t -> 'r) -> 'r
 val with_inline_pool : (t -> 'r) -> 'r
+
+(* Set the target live worker count for [pool], clamped to the [workers] cap
+   passed to [with_pool]. Raises [Invalid_argument] if [n < 0] or [pool] is
+   closed. Lowering the target immediately closes and reaps excess idle workers
+   without disrupting busy workers; busy workers that complete while the live
+   count exceeds the target retire instead of returning to the idle queue.
+   Raising the target allows subsequent [submit]/[map] calls (and queued jobs)
+   to spawn fresh workers up to the new target. Submitting or mapping work
+   while the target is [0] temporarily ensures a single worker so work never
+   deadlocks, then retires it once no unstarted work remains. On inline,
+   browser, and interpreter pools this validates arguments and is otherwise a
+   no-op. *)
+val set_target_workers : pool -> int -> unit
+
+(* Current number of live OS worker handles tracked by [pool] (idle, busy, and
+   any retiring handles whose close is still pending retry). Idle worker crashes
+   are observed on subsequent I/O rather than probed synchronously. Returns [0]
+   on inline, browser, and interpreter pools. Raises [Invalid_argument] if
+   [pool] is closed. *)
+val worker_count : pool -> int
+
 val submit : t -> task['a, 'b] -> 'a -> handle['b]
 val await : t -> handle['b] -> result['b, error]
 val wait_any : t -> list[handle['b]] -> option[int * result['b, error]]

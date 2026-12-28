@@ -176,7 +176,11 @@ let with_raw_pool raw f =
     T.close raw
   in
   match f p with
-  | exception e -> cleanup (); raise e
+  | exception e ->
+    (match cleanup () with
+     | () -> ()
+     | exception _ -> ());
+    raise e
   | result -> cleanup (); result
 
 let with_pool workers f =
@@ -184,6 +188,14 @@ let with_pool workers f =
 
 let with_inline_pool f =
   with_raw_pool (T.create_inline transport_handler) f
+
+let set_target_workers (p : t) target =
+  check_open p "set_target_workers";
+  T.set_target_workers p.raw target
+
+let worker_count (p : t) =
+  check_open p "worker_count";
+  T.worker_count p.raw
 
 let decode_reply_buf (rx : T.buf) (read_rep @ local) : result['b, error] =
   match

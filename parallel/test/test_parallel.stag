@@ -373,7 +373,28 @@ let%expect_test "Pool map, map_ok, submit/await/wait_any, macro fn, exceptions a
          (match P.await pool h3 with
           | Ok 36 -> print_endline "wait_any-ok"
           | _ -> print_endline "wait_any-bad1")
-       | _ -> print_endline "wait_any-bad"));
+       | _ -> print_endline "wait_any-bad");
+      (* Inline pool worker_count and set_target_workers contract. *)
+      let wc0 = P.worker_count pool in
+      P.set_target_workers pool 0;
+      let wc1 = P.worker_count pool in
+      P.set_target_workers pool 4;
+      let wc2 = P.worker_count pool in
+      let neg_rejected =
+        match P.set_target_workers pool (-1) with
+        | () -> false
+        | exception Invalid_argument _ -> true
+      in
+      (match P.await pool (P.submit pool sq_task 8) with
+       | Ok 64 ->
+         print_endline
+           (S.concat ":"
+              ["resize-inline";
+               Int.to_string wc0;
+               Int.to_string wc1;
+               Int.to_string wc2;
+               Core.Bool.to_string neg_rejected])
+       | _ -> print_endline "resize-inline-err"));
   (* Duplicate task name rejected. *)
   (match P.task "test_sq" (fun (x : int) -> x) with
    | _ -> print_endline "dup-unexpected"
@@ -388,9 +409,15 @@ let%expect_test "Pool map, map_ok, submit/await/wait_any, macro fn, exceptions a
   (match leaked_pool.* with
    | None -> ()
    | Some closed ->
-     match P.submit closed sq_task 1 with
-     | _ -> print_endline "closed-unexpected"
-     | exception Invalid_argument _ -> print_endline "closed-rejected");
+     (match P.submit closed sq_task 1 with
+      | _ -> print_endline "closed-unexpected"
+      | exception Invalid_argument _ -> print_endline "closed-rejected");
+     (match P.set_target_workers closed 1 with
+      | () -> print_endline "closed-resize-unexpected"
+      | exception Invalid_argument _ -> print_endline "closed-resize-rejected");
+     (match P.worker_count closed with
+      | _ -> print_endline "closed-count-unexpected"
+      | exception Invalid_argument _ -> print_endline "closed-count-rejected"));
   (* Wrong pool handle rejected. *)
   P.with_inline_pool (fun p1 ->
     P.with_inline_pool (fun p2 ->
@@ -419,9 +446,12 @@ let%expect_test "Pool map, map_ok, submit/await/wait_any, macro fn, exceptions a
     Failure: zero-boom
     50
     wait_any-ok
+    resize-inline:0:0:0:true
     dup-rejected
     zero-rejected
     closed-rejected
+    closed-resize-rejected
+    closed-count-rejected
     wrong-rejected
     main-guard-ok
   |}]
