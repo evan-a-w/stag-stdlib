@@ -1,7 +1,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include <stag_ffi.h>
+#include "../os/parallel_buf.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -24,9 +24,9 @@
 typedef stag_str_t Str;
 
 enum {
-  missing = -1,
+  missing = PARALLEL_MISSING,
   deadline_expired = -1,
-  max_ipc_frame = 256 * 1024 * 1024
+  max_ipc_frame = PARALLEL_MAX_IPC_FRAME
 };
 
 static char **current_environ(void) {
@@ -38,26 +38,8 @@ static char **current_environ(void) {
 #endif
 }
 
-static Str make_str(const char *s) {
-  return stag_str_new((const uint8_t *)s, strlen(s));
-}
-
-static int copy_text(const uint8_t *data, size_t n, char **out) {
-  if (memchr(data, 0, n)) return EINVAL;
-  char *s = malloc(n + 1);
-  if (!s) return ENOMEM;
-  memcpy(s, data, n);
-  s[n] = 0;
-  *out = s;
-  return 0;
-}
-
-static int str_to_cstr(Str value, char **out) {
-  return copy_text(stag_str_data(value), stag_str_len(value), out);
-}
-
 Str parallel_error(int64_t status) {
-  return make_str(strerror((int)status));
+  return parallel_make_str(strerror((int)status));
 }
 
 int64_t parallel_cpu_count(void) {
@@ -83,13 +65,13 @@ int64_t parallel_monotonic_ns(void) {
 
 int64_t parallel_env(Str key, Str *out) {
   char *name = NULL;
-  int err = str_to_cstr(key, &name);
+  int err = parallel_str_to_cstr(key, &name);
   if (err) return err;
   if (!*name || strchr(name, '=')) {
     err = EINVAL;
   } else {
     const char *v = getenv(name);
-    if (v) *out = make_str(v);
+    if (v) *out = parallel_make_str(v);
     else err = missing;
   }
   free(name);
@@ -209,7 +191,7 @@ int64_t parallel_executable_path(Str *out) {
   } else {
     char *resolved = realpath(path, NULL);
     if (!resolved) err = errno;
-    else { *out = make_str(resolved); free(resolved); }
+    else { *out = parallel_make_str(resolved); free(resolved); }
   }
   free(path);
   return err;
@@ -219,178 +201,13 @@ int64_t parallel_executable_path(Str *out) {
   struct stat exe, file;
   if (stat("/proc/self/exe", &exe)) return errno;
   char *path = NULL;
-  err = str_to_cstr(*out, &path);
+  err = parallel_str_to_cstr(*out, &path);
   if (err) return err;
   if (stat(path, &file)) err = errno;
   else if (exe.st_dev != file.st_dev || exe.st_ino != file.st_ino) err = ENOENT;
   free(path);
   return err;
 #endif
-}
-
-static void write_u32le_raw(uint8_t out[4], uint32_t v) {
-  out[0] = (uint8_t)(v & 0xffu);
-  out[1] = (uint8_t)((v >> 8) & 0xffu);
-  out[2] = (uint8_t)((v >> 16) & 0xffu);
-  out[3] = (uint8_t)((v >> 24) & 0xffu);
-}
-
-static uint32_t read_u32le_raw(const uint8_t in[4]) {
-  return (uint32_t)in[0]
-       | ((uint32_t)in[1] << 8)
-       | ((uint32_t)in[2] << 16)
-       | ((uint32_t)in[3] << 24);
-}
-
-/* ---- Reusable zero-GC-allocation byte buffers ---- */
-
-struct parallel_buf {
-  uint8_t *data;
-  size_t len;
-  size_t cap;
-};
-
-static int buf_reserve(struct parallel_buf *b, size_t extra) {
-  if (extra > PTRDIFF_MAX - b->len) return ENOMEM;
-  size_t needed = b->len + extra;
-  if (needed <= b->cap) return 0;
-  size_t cap = b->cap ? b->cap * 2 : 256;
-  while (cap < needed) {
-    if (cap > PTRDIFF_MAX / 2) { cap = needed; break; }
-    cap *= 2;
-  }
-  uint8_t *grown = realloc(b->data, cap);
-  if (!grown) return ENOMEM;
-  b->data = grown;
-  b->cap = cap;
-  return 0;
-}
-
-int64_t parallel_buf_create(int64_t initial_cap) {
-  struct parallel_buf *b = malloc(sizeof *b);
-  if (!b) abort();
-  size_t cap = initial_cap > 64 ? (size_t)initial_cap : 64;
-  b->data = malloc(cap);
-  if (!b->data) abort();
-  b->len = 0;
-  b->cap = cap;
-  return (int64_t)(intptr_t)b;
-}
-
-void parallel_buf_free(int64_t h) {
-  struct parallel_buf *b = (struct parallel_buf *)(intptr_t)h;
-  if (!b) return;
-  free(b->data);
-  free(b);
-}
-
-void parallel_buf_clear(int64_t h) {
-  struct parallel_buf *b = (struct parallel_buf *)(intptr_t)h;
-  b->len = 0;
-}
-
-int64_t parallel_buf_len(int64_t h) {
-  const struct parallel_buf *b = (const struct parallel_buf *)(intptr_t)h;
-  return (int64_t)b->len;
-}
-
-void parallel_buf_write_u8(int64_t h, int64_t v) {
-  struct parallel_buf *b = (struct parallel_buf *)(intptr_t)h;
-  if (buf_reserve(b, 1)) abort();
-  b->data[b->len++] = (uint8_t)(v & 0xff);
-}
-
-void parallel_buf_write_u16le(int64_t h, int64_t v) {
-  struct parallel_buf *b = (struct parallel_buf *)(intptr_t)h;
-  if (buf_reserve(b, 2)) abort();
-  uint16_t u = (uint16_t)v;
-  b->data[b->len++] = (uint8_t)(u & 0xffu);
-  b->data[b->len++] = (uint8_t)((u >> 8) & 0xffu);
-}
-
-void parallel_buf_write_u32le(int64_t h, int64_t v) {
-  struct parallel_buf *b = (struct parallel_buf *)(intptr_t)h;
-  if (buf_reserve(b, 4)) abort();
-  write_u32le_raw(b->data + b->len, (uint32_t)v);
-  b->len += 4;
-}
-
-void parallel_buf_write_i64le(int64_t h, int64_t v) {
-  struct parallel_buf *b = (struct parallel_buf *)(intptr_t)h;
-  if (buf_reserve(b, 8)) abort();
-  uint64_t u = (uint64_t)v;
-  for (int i = 0; i < 8; ++i) b->data[b->len++] = (uint8_t)((u >> (8 * i)) & 0xffu);
-}
-
-void parallel_buf_write_uvarint(int64_t h, int64_t v) {
-  struct parallel_buf *b = (struct parallel_buf *)(intptr_t)h;
-  if (buf_reserve(b, 10)) abort();
-  uint64_t u = (uint64_t)v;
-  while (u >= 128u) {
-    b->data[b->len++] = (uint8_t)((u & 0x7fu) | 0x80u);
-    u >>= 7;
-  }
-  b->data[b->len++] = (uint8_t)u;
-}
-
-void parallel_buf_write_svarint(int64_t h, int64_t v) {
-  uint64_t u = ((uint64_t)v << 1) ^ (uint64_t)(v >> 63);
-  parallel_buf_write_uvarint(h, (int64_t)u);
-}
-
-void parallel_buf_write_bytes(int64_t h, Str s) {
-  struct parallel_buf *b = (struct parallel_buf *)(intptr_t)h;
-  size_t n = stag_str_len(s);
-  if (n == 0) return;
-  if (buf_reserve(b, n)) abort();
-  memcpy(b->data + b->len, stag_str_data(s), n);
-  b->len += n;
-}
-
-int64_t parallel_buf_read_u8(int64_t h, int64_t pos) {
-  const struct parallel_buf *b = (const struct parallel_buf *)(intptr_t)h;
-  return (int64_t)b->data[(size_t)pos];
-}
-
-int64_t parallel_buf_read_u16le(int64_t h, int64_t pos) {
-  const struct parallel_buf *b = (const struct parallel_buf *)(intptr_t)h;
-  const uint8_t *p = b->data + (size_t)pos;
-  return (int64_t)((uint64_t)p[0] | ((uint64_t)p[1] << 8));
-}
-
-int64_t parallel_buf_read_u32le(int64_t h, int64_t pos) {
-  const struct parallel_buf *b = (const struct parallel_buf *)(intptr_t)h;
-  return (int64_t)read_u32le_raw(b->data + (size_t)pos);
-}
-
-int64_t parallel_buf_read_i64le(int64_t h, int64_t pos) {
-  const struct parallel_buf *b = (const struct parallel_buf *)(intptr_t)h;
-  const uint8_t *p = b->data + (size_t)pos;
-  uint64_t v = 0;
-  for (int i = 0; i < 8; ++i) v |= (uint64_t)p[i] << (8 * i);
-  return (int64_t)v;
-}
-
-Str parallel_buf_read_bytes(int64_t h, int64_t pos, int64_t len) {
-  const struct parallel_buf *b = (const struct parallel_buf *)(intptr_t)h;
-  if (len <= 0) return stag_str_new((const uint8_t *)"", 0);
-  return stag_str_new(b->data + (size_t)pos, (size_t)len);
-}
-
-Str parallel_buf_to_string(int64_t h) {
-  const struct parallel_buf *b = (const struct parallel_buf *)(intptr_t)h;
-  if (b->len == 0) return stag_str_new((const uint8_t *)"", 0);
-  return stag_str_new(b->data, b->len);
-}
-
-void parallel_buf_set_string(int64_t h, Str s) {
-  struct parallel_buf *b = (struct parallel_buf *)(intptr_t)h;
-  b->len = 0;
-  size_t n = stag_str_len(s);
-  if (n == 0) return;
-  if (buf_reserve(b, n)) abort();
-  memcpy(b->data, stag_str_data(s), n);
-  b->len = n;
 }
 
 /* ---- Persistent framed-IPC worker channel ---- */
@@ -584,27 +401,6 @@ static int set_nonblock(int fd) {
   return 0;
 }
 
-struct cursor { const uint8_t *p; size_t left; };
-
-static int read_u32le_cursor(struct cursor *c, uint32_t *out) {
-  if (c->left < 4) return EINVAL;
-  *out = read_u32le_raw(c->p);
-  c->p += 4;
-  c->left -= 4;
-  return 0;
-}
-
-static int read_field_cursor(struct cursor *c, char **out) {
-  uint32_t n = 0;
-  int err = read_u32le_cursor(c, &n);
-  if (err) return err;
-  if ((size_t)n > c->left) return EINVAL;
-  err = copy_text(c->p, (size_t)n, out);
-  c->p += (size_t)n;
-  c->left -= (size_t)n;
-  return err;
-}
-
 static int build_worker_env(char **extra_keys, char **extra_vals, size_t extra_count,
                             char ***envp_out) {
   for (size_t i = 0; i < extra_count; ++i) {
@@ -665,9 +461,9 @@ static void free_str_array(char **arr) {
 
 int64_t parallel_spawn_worker(int64_t spec_buf_h, int64_t *id_out) {
   const struct parallel_buf *spec = (const struct parallel_buf *)(intptr_t)spec_buf_h;
-  struct cursor c = {spec->data, spec->len};
+  struct parallel_cursor c = {spec->data, spec->len};
   uint32_t argc = 0, envc = 0;
-  int err = read_u32le_cursor(&c, &argc);
+  int err = parallel_cursor_read_u32le(&c, &argc);
   if (!err && argc == 0) err = EINVAL;
   char **argv = NULL;
   size_t argv_read = 0;
@@ -675,9 +471,9 @@ int64_t parallel_spawn_worker(int64_t spec_buf_h, int64_t *id_out) {
     argv = calloc((size_t)argc + 1, sizeof *argv);
     if (!argv) err = ENOMEM;
   }
-  while (!err && argv_read < argc) err = read_field_cursor(&c, &argv[argv_read++]);
+  while (!err && argv_read < argc) err = parallel_cursor_read_field(&c, &argv[argv_read++]);
   if (!err && (!argv[0] || !argv[0][0])) err = EINVAL;
-  if (!err) err = read_u32le_cursor(&c, &envc);
+  if (!err) err = parallel_cursor_read_u32le(&c, &envc);
   char **extra_keys = NULL;
   char **extra_vals = NULL;
   size_t env_read = 0;
@@ -687,8 +483,8 @@ int64_t parallel_spawn_worker(int64_t spec_buf_h, int64_t *id_out) {
     if (!extra_keys || !extra_vals) err = ENOMEM;
   }
   while (!err && env_read < envc) {
-    err = read_field_cursor(&c, &extra_keys[env_read]);
-    if (!err) err = read_field_cursor(&c, &extra_vals[env_read]);
+    err = parallel_cursor_read_field(&c, &extra_keys[env_read]);
+    if (!err) err = parallel_cursor_read_field(&c, &extra_vals[env_read]);
     if (!err) ++env_read;
   }
   if (!err && c.left != 0) err = EINVAL;
@@ -843,7 +639,7 @@ static int worker_drain_read(struct ipc_worker *w, int stop_on_frame) {
       if (n > 0) {
         w->hdr_len += (size_t)n;
         if (w->hdr_len == 4) {
-          uint32_t frame_len = read_u32le_raw(w->hdr_buf);
+          uint32_t frame_len = parallel_read_u32le_raw(w->hdr_buf);
           w->hdr_len = 0;
           if (frame_len > (uint32_t)max_ipc_frame) {
             w->rx_err = EMSGSIZE;
@@ -912,7 +708,7 @@ static int worker_pop_frame_to_buf(struct ipc_worker *w, struct parallel_buf *ds
     --w->q_len;
     dst->len = 0;
     if (f.len > 0) {
-      int rerr = buf_reserve(dst, f.len);
+      int rerr = parallel_buf_reserve(dst, f.len);
       if (rerr) { free(f.data); return rerr; }
       memcpy(dst->data, f.data, f.len);
       dst->len = f.len;
@@ -924,7 +720,7 @@ static int worker_pop_frame_to_buf(struct ipc_worker *w, struct parallel_buf *ds
   if (w->body_ready) {
     dst->len = 0;
     if (w->body_expected > 0) {
-      int rerr = buf_reserve(dst, w->body_expected);
+      int rerr = parallel_buf_reserve(dst, w->body_expected);
       if (rerr) return rerr;
       memcpy(dst->data, w->body_buf, w->body_expected);
       dst->len = w->body_expected;
@@ -973,7 +769,7 @@ int64_t parallel_worker_send_buf(int64_t id, int64_t buf_h) {
   const struct parallel_buf *b = (const struct parallel_buf *)(intptr_t)buf_h;
   if (b->len > (size_t)max_ipc_frame) return EMSGSIZE;
   uint8_t hdr[4];
-  write_u32le_raw(hdr, (uint32_t)b->len);
+  parallel_write_u32le_raw(hdr, (uint32_t)b->len);
   size_t total = 4 + b->len;
   size_t sent = 0;
   while (sent < total) {
@@ -1022,9 +818,7 @@ int64_t parallel_worker_recv_any_buf(int64_t ids_buf_h, int64_t timeout_ms, int6
   int64_t *ids = count <= 16 ? stack_ids : malloc(count * sizeof *ids);
   if (!ids) return ENOMEM;
   for (size_t i = 0; i < count; ++i) {
-    uint64_t v = 0;
-    for (int b = 0; b < 8; ++b) v |= (uint64_t)ids_b->data[i * 8 + (size_t)b] << (8 * b);
-    ids[i] = (int64_t)v;
+    ids[i] = (int64_t)parallel_read_u64le_raw(ids_b->data + i * 8);
   }
   for (size_t i = 0; i < count; ++i) {
     size_t idx;
@@ -1207,10 +1001,10 @@ int64_t parallel_worker_ipc_read_buf(int64_t buf_h) {
   int err = read_fd_exact(3, hdr, 4, &eof);
   if (err) return err;
   if (eof) return missing;
-  uint32_t len = read_u32le_raw(hdr);
+  uint32_t len = parallel_read_u32le_raw(hdr);
   if (len > (uint32_t)max_ipc_frame) return EMSGSIZE;
   if (len == 0) return 0;
-  err = buf_reserve(b, (size_t)len);
+  err = parallel_buf_reserve(b, (size_t)len);
   if (err) return err;
   err = read_fd_exact(3, b->data, (size_t)len, NULL);
   if (!err) b->len = (size_t)len;
@@ -1222,7 +1016,7 @@ int64_t parallel_worker_ipc_write_buf(int64_t buf_h) {
   const struct parallel_buf *b = (const struct parallel_buf *)(intptr_t)buf_h;
   if (b->len > (size_t)max_ipc_frame) return EMSGSIZE;
   uint8_t hdr[4];
-  write_u32le_raw(hdr, (uint32_t)b->len);
+  parallel_write_u32le_raw(hdr, (uint32_t)b->len);
   int err = write_fd_exact(4, hdr, 4);
   if (!err && b->len > 0) err = write_fd_exact(4, b->data, b->len);
   return err;
