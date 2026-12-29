@@ -12,6 +12,7 @@ static void *counted_realloc(void *p, size_t n) { c_heap_allocs++; return reallo
 #define malloc counted_malloc
 #define calloc counted_calloc
 #define realloc counted_realloc
+#include "../os/parallel_buf.c"
 #include "parallel_posix.c"
 #undef malloc
 #undef calloc
@@ -95,7 +96,7 @@ static int run_worker(void) {
     }
     if (len == 7 && memcmp(raw->data, "BIG_HDR", 7) == 0) {
       uint8_t hdr[4];
-      write_u32le_raw(hdr, 0x20000000u);
+      parallel_write_u32le_raw(hdr, 0x20000000u);
       (void)write_fd_exact(4, hdr, 4);
       _exit(0);
     }

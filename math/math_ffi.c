@@ -1,17 +1,28 @@
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #if !defined(_POSIX_C_SOURCE) || _POSIX_C_SOURCE < 200809L
 #undef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include <stdatomic.h>
+#endif
+
 #include <stag_ffi.h>
 #include <locale.h>
 
 #include <limits.h>
 #include <math.h>
-#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
 
 _Static_assert(sizeof(unsigned long long) == 8,
                "expected 64-bit unsigned long long for bit intrinsics");
@@ -58,6 +69,27 @@ double stag_math_f64_of_f32(float x) { return (double)x; }
 /* --- Deterministic decimal formatting (normalizes -0.0 and -0.000) --- */
 
 /* The published locale is immutable and lives for the process lifetime. */
+#ifdef _WIN32
+static INIT_ONCE numeric_locale_once = INIT_ONCE_STATIC_INIT;
+static _locale_t cached_numeric_locale = NULL;
+
+static BOOL CALLBACK init_numeric_locale_cb(PINIT_ONCE once, PVOID param,
+                                            PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    cached_numeric_locale = _create_locale(LC_NUMERIC, "C");
+    return cached_numeric_locale != NULL;
+}
+
+static _locale_t numeric_locale(void) {
+    if (!InitOnceExecuteOnce(&numeric_locale_once, init_numeric_locale_cb,
+                             NULL, NULL)) {
+        return NULL;
+    }
+    return cached_numeric_locale;
+}
+#else
 static locale_t numeric_locale(void) {
     static _Atomic(locale_t) cached;
     locale_t current = atomic_load(&cached);
@@ -74,6 +106,7 @@ static locale_t numeric_locale(void) {
     freelocale(candidate);
     return current;
 }
+#endif
 
 static stag_str_t format_double_fixed(double x, int64_t decimals) {
     if (isnan(x)) {
@@ -93,6 +126,14 @@ static stag_str_t format_double_fixed(double x, int64_t decimals) {
     if (x == 0.0) {
         x = 0.0;
     }
+    char buf[512];
+#ifdef _WIN32
+    _locale_t numeric = numeric_locale();
+    if (!numeric) {
+        return stag_str_new(NULL, 0);
+    }
+    int n = _snprintf_l(buf, sizeof(buf), "%.*f", numeric, (int)decimals, x);
+#else
     /* Change only the calling thread's numeric locale. */
     locale_t numeric = numeric_locale();
     if (!numeric) {
@@ -102,9 +143,9 @@ static stag_str_t format_double_fixed(double x, int64_t decimals) {
     if (!previous) {
         return stag_str_new(NULL, 0);
     }
-    char buf[512];
     int n = snprintf(buf, sizeof(buf), "%.*f", (int)decimals, x);
     uselocale(previous);
+#endif
     if (n < 0 || (size_t)n >= sizeof(buf)) {
         return stag_str_new(NULL, 0);
     }
@@ -135,19 +176,45 @@ stag_str_t stag_math_f64_to_string_fixed(int64_t decimals, double x) {
 /* --- 64-bit bit intrinsics --- */
 
 int64_t stag_math_popcnt_u64(uint64_t x) {
+#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_M_X64)
+    return (int64_t)__popcnt64(x);
+#elif defined(_M_ARM64)
+    return (int64_t)_CountOneBits64(x);
+#else
+    x = x - ((x >> 1) & UINT64_C(0x5555555555555555));
+    x = (x & UINT64_C(0x3333333333333333)) +
+        ((x >> 2) & UINT64_C(0x3333333333333333));
+    x = (x + (x >> 4)) & UINT64_C(0x0f0f0f0f0f0f0f0f);
+    return (int64_t)((x * UINT64_C(0x0101010101010101)) >> 56);
+#endif
+#else
     return (int64_t)__builtin_popcountll((unsigned long long)x);
+#endif
 }
 
 int64_t stag_math_ctz_u64(uint64_t x) {
     if (x == 0) {
         return 64;
     }
+#if defined(_MSC_VER) && !defined(__clang__)
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, x);
+    return (int64_t)idx;
+#else
     return (int64_t)__builtin_ctzll((unsigned long long)x);
+#endif
 }
 
 int64_t stag_math_clz_u64(uint64_t x) {
     if (x == 0) {
         return 64;
     }
+#if defined(_MSC_VER) && !defined(__clang__)
+    unsigned long idx = 0;
+    _BitScanReverse64(&idx, x);
+    return (int64_t)(63u - idx);
+#else
     return (int64_t)__builtin_clzll((unsigned long long)x);
+#endif
 }
