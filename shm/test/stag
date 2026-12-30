@@ -1,0 +1,1 @@
+(test (name shm_test) (libraries shm parallel))

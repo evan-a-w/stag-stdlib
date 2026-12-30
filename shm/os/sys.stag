@@ -1,0 +1,59 @@
+type handle = int
+
+external raw_error : int -> string = "stag_shm_error"
+external raw_create : int -> ptr[int] -> ptr[string] -> int = "stag_shm_create"
+external raw_open : string -> int -> int -> ptr[int] @ local -> int = "stag_shm_open" [@@noalloc]
+external raw_unlink_name : int -> int = "stag_shm_unlink_name" [@@noalloc]
+external raw_close : int -> int = "stag_shm_close" [@@noalloc]
+
+external get_u8 : handle @ _ -> int -> u8 = "stag_shm_get_u8" [@@noalloc]
+external set_u8 : handle @ _[<= writable] -> int -> u8 -> unit = "stag_shm_set_u8" [@@noalloc]
+external get_i8 : handle @ _ -> int -> i8 = "stag_shm_get_i8" [@@noalloc]
+external set_i8 : handle @ _[<= writable] -> int -> i8 -> unit = "stag_shm_set_i8" [@@noalloc]
+external get_u16 : handle @ _ -> int -> u16 = "stag_shm_get_u16" [@@noalloc]
+external set_u16 : handle @ _[<= writable] -> int -> u16 -> unit = "stag_shm_set_u16" [@@noalloc]
+external get_i16 : handle @ _ -> int -> i16 = "stag_shm_get_i16" [@@noalloc]
+external set_i16 : handle @ _[<= writable] -> int -> i16 -> unit = "stag_shm_set_i16" [@@noalloc]
+external get_u32 : handle @ _ -> int -> u32 = "stag_shm_get_u32" [@@noalloc]
+external set_u32 : handle @ _[<= writable] -> int -> u32 -> unit = "stag_shm_set_u32" [@@noalloc]
+external get_i32 : handle @ _ -> int -> i32 = "stag_shm_get_i32" [@@noalloc]
+external set_i32 : handle @ _[<= writable] -> int -> i32 -> unit = "stag_shm_set_i32" [@@noalloc]
+external get_u64 : handle @ _ -> int -> u64 = "stag_shm_get_u64" [@@noalloc]
+external set_u64 : handle @ _[<= writable] -> int -> u64 -> unit = "stag_shm_set_u64" [@@noalloc]
+external get_i64 : handle @ _ -> int -> i64 = "stag_shm_get_i64" [@@noalloc]
+external set_i64 : handle @ _[<= writable] -> int -> i64 -> unit = "stag_shm_set_i64" [@@noalloc]
+external get_f32 : handle @ _ -> int -> f32 = "stag_shm_get_f32" [@@noalloc]
+external set_f32 : handle @ _[<= writable] -> int -> f32 -> unit = "stag_shm_set_f32" [@@noalloc]
+external get_f64 : handle @ _ -> int -> f64 = "stag_shm_get_f64" [@@noalloc]
+external set_f64 : handle @ _[<= writable] -> int -> f64 -> unit = "stag_shm_set_f64" [@@noalloc]
+
+external fill_zero : handle @ _[<= writable] -> int -> int -> unit = "stag_shm_fill_zero" [@@noalloc]
+external fill_u8 : handle @ _[<= writable] -> int -> int -> u8 -> unit = "stag_shm_fill_u8" [@@noalloc]
+external blit : handle @ _ -> int -> handle @ _[<= writable] -> int -> int -> unit = "stag_shm_blit" [@@noalloc]
+external copy_from_string : handle @ _[<= writable] -> int -> string @ _ -> int -> int -> unit = "stag_shm_copy_from_string" [@@noalloc]
+external copy_to_string : handle @ _ -> int -> int -> string = "stag_shm_copy_to_string"
+
+let create byte_len =
+  let out_h = Ptr.make 0 in
+  let out_name = Ptr.make "" in
+  match raw_create byte_len out_h out_name with
+  | 0 -> Ok (out_h.*, out_name.*)
+  | code -> Error (raw_error code)
+
+let open_slab name byte_len writable =
+  region_
+    let out_h = stack_ Ptr.make 0 in
+    let wflag = match writable with true -> 1 | false -> 0 in
+    match raw_open name byte_len wflag out_h with
+    | 0 -> Ok out_h.*
+    | code -> Error (raw_error code)
+
+let unlink_name h =
+  match raw_unlink_name h with
+  | 0 -> Ok ()
+  | code -> Error (raw_error code)
+
+let close h =
+  match raw_close h with
+  | 0 -> Ok ()
+  | code -> Error (raw_error code)

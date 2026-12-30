@@ -1,0 +1,190 @@
+(* Pure Stag in-process shared-memory fallback for JS (Node/Browser) and Interpreter. *)
+
+module H = Core.Hashtbl
+module S = Core.String
+
+type backing = {
+  bytes : array[u8];
+  refcount : ptr[int];
+  unlinked : ptr[bool];
+}
+
+type handle = {
+  backing : backing;
+  is_creator : bool;
+  name : string @@ global gc;
+  closed : ptr[bool];
+}
+
+let registry : H.t[string, backing] = H.create 16
+let next_gen = Ptr.make 1
+
+let create byte_len =
+  match Int.le byte_len 0 with
+  | true -> Error "byte_len must be > 0"
+  | false ->
+    let gen = next_gen.* in
+    next_gen.* <- Int.add gen 1;
+    let name = S.concat "" ["/shm-mem-"; Int.to_string gen] in
+    let b = {
+      bytes = Array.make byte_len 0u8;
+      refcount = Ptr.make 1;
+      unlinked = Ptr.make false;
+    } in
+    H.set registry name b;
+    Ok ({backing = b; is_creator = true; name = name; closed = Ptr.make false}, name)
+
+let open_slab name byte_len (_writable : bool) =
+  match Int.le byte_len 0 with
+  | true -> Error "byte_len must be > 0"
+  | false ->
+    match H.find registry name with
+    | None -> Error "Shared memory object not found"
+    | Some b ->
+      match Int.lt (Array.length b.bytes) byte_len with
+      | true -> Error "Shared memory object smaller than requested byte_len"
+      | false ->
+        b.refcount.* <- Int.add b.refcount.* 1;
+        Ok {backing = b; is_creator = false; name = name; closed = Ptr.make false}
+
+let unlink_name h =
+  (match h.is_creator, h.backing.unlinked.* with
+   | true, false ->
+     h.backing.unlinked.* <- true;
+     H.remove registry h.name
+   | _ -> ());
+  Ok ()
+
+let close h =
+  (match h.closed.* with
+   | true -> ()
+   | false ->
+     h.closed.* <- true;
+     (match h.is_creator, h.backing.unlinked.* with
+      | true, false ->
+        h.backing.unlinked.* <- true;
+        H.remove registry h.name
+      | _ -> ());
+     h.backing.refcount.* <- Int.sub h.backing.refcount.* 1);
+  Ok ()
+
+let read_b h off = U8.to_int h.backing.bytes.[off]
+let write_b h off v = h.backing.bytes.[off] <- U8.of_int v
+
+let get_u8 h off = h.backing.bytes.[off]
+let set_u8 h off (v : u8) = h.backing.bytes.[off] <- v
+
+let get_i8 h off = I8.of_int (read_b h off)
+let set_i8 h off (v : i8) = write_b h off (I8.to_int v)
+
+let read_u16_int h off =
+  Int.bor (read_b h off) (Unsafe.Int.lsl (read_b h (Int.add off 1)) 8)
+
+let write_u16_int h off v =
+  write_b h off v;
+  write_b h (Int.add off 1) (Unsafe.Int.lsr v 8)
+
+let get_u16 h off = U16.of_int (read_u16_int h off)
+let set_u16 h off (v : u16) = write_u16_int h off (U16.to_int v)
+
+let get_i16 h off = I16.of_int (read_u16_int h off)
+let set_i16 h off (v : i16) = write_u16_int h off (I16.to_int v)
+
+let read_u32_int h off =
+  let b0 = read_b h off in
+  let b1 = read_b h (Int.add off 1) in
+  let b2 = read_b h (Int.add off 2) in
+  let b3 = read_b h (Int.add off 3) in
+  Int.bor
+    (Int.bor b0 (Unsafe.Int.lsl b1 8))
+    (Int.bor (Unsafe.Int.lsl b2 16) (Unsafe.Int.lsl b3 24))
+
+let write_u32_int h off v =
+  write_b h off v;
+  write_b h (Int.add off 1) (Unsafe.Int.lsr v 8);
+  write_b h (Int.add off 2) (Unsafe.Int.lsr v 16);
+  write_b h (Int.add off 3) (Unsafe.Int.lsr v 24)
+
+let get_u32 h off = U32.of_int (read_u32_int h off)
+let set_u32 h off (v : u32) = write_u32_int h off (U32.to_int v)
+
+let get_i32 h off = I32.of_int (read_u32_int h off)
+let set_i32 h off (v : i32) = write_u32_int h off (I32.to_int v)
+
+let read_i64_int h off =
+  let lo = read_u32_int h off in
+  let hi = read_u32_int h (Int.add off 4) in
+  Int.bor lo (Unsafe.Int.lsl hi 32)
+
+let write_i64_int h off v =
+  write_u32_int h off v;
+  write_u32_int h (Int.add off 4) (Unsafe.Int.lsr v 32)
+
+let get_u64 h off = U64.of_int (read_i64_int h off)
+let set_u64 h off (v : u64) = write_i64_int h off (U64.to_int v)
+
+let get_i64 h off = I64.of_int (read_i64_int h off)
+let set_i64 h off (v : i64) = write_i64_int h off (I64.to_int v)
+
+let get_f32 h off = F32.of_bits (get_u32 h off)
+let set_f32 h off (v : f32) = set_u32 h off (F32.to_bits v)
+
+let get_f64 h off = F64.of_bits (get_u64 h off)
+let set_f64 h off (v : f64) = set_u64 h off (F64.to_bits v)
+
+let fill_u8 h off len (v : u8) =
+  let arr = h.backing.bytes in
+  let loop i =
+    match Int.lt i len with
+    | false -> ()
+    | true ->
+      arr.[Int.add off i] <- v;
+      loop (Int.add i 1)
+  in
+  loop 0 [@nontail]
+
+let fill_zero h off len = fill_u8 h off len 0u8
+
+let blit src src_off dst dst_off len =
+  let s_arr = src.backing.bytes in
+  let d_arr = dst.backing.bytes in
+  let backwards = Int.gt dst_off src_off in
+  let loop i =
+    match Int.lt i len with
+    | false -> ()
+    | true ->
+      let j =
+        match backwards with
+        | false -> i
+        | true -> Int.sub (Int.sub len 1) i
+      in
+      d_arr.[Int.add dst_off j] <- s_arr.[Int.add src_off j];
+      loop (Int.add i 1)
+  in
+  loop 0 [@nontail]
+
+let copy_from_string h off src src_off len =
+  let arr = h.backing.bytes in
+  let loop i =
+    match Int.lt i len with
+    | false -> ()
+    | true ->
+      arr.[Int.add off i] <- U8.of_int (Char.code (String.get src (Int.add src_off i)));
+      loop (Int.add i 1)
+  in
+  loop 0 [@nontail]
+
+let copy_to_string h off len =
+  match Int.le len 0 with
+  | true -> ""
+  | false ->
+    let arr = h.backing.bytes in
+    let out = Core.Bytes.create len in
+    let loop i =
+      match Int.lt i len with
+      | false -> Core.Bytes.to_string out
+      | true ->
+        Core.Bytes.set out i (Core.Char.of_code_exn (U8.to_int arr.[Int.add off i]));
+        loop (Int.add i 1)
+    in
+    loop 0 [@nontail]

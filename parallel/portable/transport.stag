@@ -176,17 +176,42 @@ let submit_buf (pool : raw_pool) (tx : buf) =
   | res -> release_buf pool rx; res
   | exception e -> release_buf pool rx; raise e
 
+let bad_handle_msg op =
+  S.concat "" ["Parallel.Pool."; op; ": unknown, already-consumed, or cancelled handle"]
+
 let await_buf (pool : raw_pool) id (rx : buf) =
   check_open pool "await";
   match H.find pool.results id with
-  | None -> raise (Invalid_argument "Parallel.Pool.await: unknown or already-awaited handle")
+  | None -> raise (Invalid_argument (bad_handle_msg "await"))
   | Some frame ->
     H.remove pool.results id;
     buf_set_string rx frame;
     Ok ()
 
-let wait_any_buf (pool : raw_pool) ids (rx : buf) =
-  check_open pool "wait_any";
+let poll (pool : raw_pool) =
+  check_open pool "poll";
+  0
+
+let take_ready_buf (pool : raw_pool) id (rx : buf) =
+  check_open pool "take_ready";
+  match H.find pool.results id with
+  | None -> raise (Invalid_argument (bad_handle_msg "take_ready"))
+  | Some frame ->
+    H.remove pool.results id;
+    buf_set_string rx frame;
+    Some (Ok ())
+
+let try_await_buf (pool : raw_pool) id (rx : buf) =
+  check_open pool "try_await";
+  match H.find pool.results id with
+  | None -> raise (Invalid_argument (bad_handle_msg "try_await"))
+  | Some frame ->
+    H.remove pool.results id;
+    buf_set_string rx frame;
+    Some (Ok ())
+
+let wait_any_timeout_buf (pool : raw_pool) op (_timeout_ms : int) ids (rx : buf) =
+  check_open pool op;
   match ids with
   | [] -> None
   | Cons *(first, _) ->
@@ -194,13 +219,25 @@ let wait_any_buf (pool : raw_pool) ids (rx : buf) =
       (fun id ->
          match H.mem pool.results id with
          | true -> ()
-         | false ->
-           raise (Invalid_argument "Parallel.Pool.wait_any: unknown or already-awaited handle"))
+         | false -> raise (Invalid_argument (bad_handle_msg op)))
       ids;
     let frame = H.find_exn pool.results first in
     H.remove pool.results first;
     buf_set_string rx frame;
     Some (0, Ok ())
+
+let wait_any_buf (pool : raw_pool) ids (rx : buf) =
+  wait_any_timeout_buf pool "wait_any" (-1) ids rx
+
+let cancel (pool : raw_pool) id =
+  check_open pool "cancel";
+  match H.mem pool.results id with
+  | false -> raise (Invalid_argument (bad_handle_msg "cancel"))
+  | true -> H.remove pool.results id
+
+let pending_count (pool : raw_pool) =
+  check_open pool "pending_count";
+  H.length pool.results
 
 let map_buf (pool : raw_pool) n (encode_slot @ local) (decode_slot @ local) =
   check_open pool "map";

@@ -1,0 +1,384 @@
+module W = Parallel.Wire
+module P = Parallel.Pool
+module S = Core.String
+module B = Core.Bytes
+module Shm = Shm.Shm
+module V = Shm.View
+
+let raises_invalid_arg (f : (unit -> 'a) @ local) =
+  match f () with
+  | _ -> false
+  | exception Invalid_argument _ -> true
+
+let raises_sys_error (f : (unit -> 'a) @ local) =
+  match f () with
+  | _ -> false
+  | exception Sys_error _ -> true
+
+let both a b =
+  match a, b with
+  | true, true -> true
+  | _ -> false
+
+let%expect_test "Shm lifecycle, Token_wire, scalars, bulk ops, and error handling" =
+  (* Invalid size rejected. *)
+  let bad_zero = raises_invalid_arg (fun (_ : unit) -> Shm.create 0) in
+  let bad_neg = raises_invalid_arg (fun (_ : unit) -> Shm.create (-16)) in
+
+  let slab = Shm.create 256 in
+  let init_len = Shm.byte_len slab in
+  let init_closed = Shm.is_closed slab in
+  (* Newly created slab is zero-initialized. *)
+  let init_z =
+    both (U8.equal (Shm.get_u8 slab 0) 0u8) (U64.equal (Shm.get_u64 slab 248) 0u64)
+  in
+
+  (* All 10 scalar types including extreme/boundary values and unaligned raw offsets. *)
+  Shm.set_u8 slab 0 255u8;
+  Shm.set_i8 slab 1 (-128i8);
+  Shm.set_u16 slab 3 65535u16;
+  Shm.set_i16 slab 5 (-32768i16);
+  Shm.set_u32 slab 9 4294967295u32;
+  Shm.set_i32 slab 13 (-2147483648i32);
+  Shm.set_u64 slab 19 18446744073709551615u64;
+  Shm.set_i64 slab 27 (-9223372036854775808i64);
+  Shm.set_f32 slab 37 3.5f32;
+  Shm.set_f64 slab 43 (-12.25);
+
+  let scalars_ok =
+    S.concat " " [
+      U8.to_string (Shm.get_u8 slab 0);
+      I8.to_string (Shm.get_i8 slab 1);
+      U16.to_string (Shm.get_u16 slab 3);
+      I16.to_string (Shm.get_i16 slab 5);
+      U32.to_string (Shm.get_u32 slab 9);
+      I32.to_string (Shm.get_i32 slab 13);
+      U64.to_string (Shm.get_u64 slab 19);
+      I64.to_string (Shm.get_i64 slab 27);
+      U32.to_string (F32.to_bits (Shm.get_f32 slab 37));
+      U64.to_string (F64.to_bits (Shm.get_f64 slab 43));
+    ]
+  in
+
+  (* Token_wire round-trip + open_rw / open_ro sharing the same backing memory. *)
+  let tok = Shm.token slab in
+  let tok2 =
+    match W.decode (W.encode tok) with
+    | Ok t -> t
+    | Error msg -> raise (Failure msg)
+  in
+  let rw = Shm.open_rw tok2 in
+  let ro = Shm.open_ro tok2 in
+
+  (* Mutation via rw is immediately visible through slab and ro. *)
+  Shm.set_i32 rw 64 123456i32;
+  let shared_seen =
+    both
+      (I32.equal (Shm.get_i32 slab 64) 123456i32)
+      (I32.equal (Shm.get_i32 ro 64) 123456i32)
+  in
+  (* Runtime read-only guard on open_ro rejects writes even without mode annotations. *)
+  let ro_write_rejected = raises_invalid_arg (fun (_ : unit) -> Shm.set_u8 ro 0 1u8) in
+  let ro_fill_rejected = raises_invalid_arg (fun (_ : unit) -> Shm.fill_zero ro 0 4) in
+  let ro_blit_dst_rejected = raises_invalid_arg (fun (_ : unit) -> Shm.blit slab 0 ro 0 4) in
+
+  (* Bulk operations: fill_u8, fill_zero, overlapping blit forward & backward, string & bytes. *)
+  Shm.fill_u8 slab 80 8 65u8;
+  let s_fill = Shm.copy_to_string slab 80 8 in
+  Shm.fill_zero slab 82 4;
+  let s_zeroed =
+    both
+      (U8.equal (Shm.get_u8 slab 81) 65u8)
+      (both (U8.equal (Shm.get_u8 slab 82) 0u8) (U8.equal (Shm.get_u8 slab 86) 65u8))
+  in
+  Shm.copy_from_string slab 100 "abcdefghij" 0 10;
+  (* Overlapping forward shift: [100..108) -> [102..110) => "ababcdefgh" *)
+  Shm.blit slab 100 slab 102 8;
+  let blit_fwd = Shm.copy_to_string slab 100 10 in
+  (* Overlapping backward shift: [102..110) -> [100..108) => "abcdefghgh" *)
+  Shm.blit slab 102 slab 100 8;
+  let blit_bwd = Shm.copy_to_string slab 100 10 in
+
+  (* copy_from_bytes / copy_to_bytes including embedded NULs. *)
+  let b_in = B.of_string "xy\000z!" in
+  Shm.copy_from_bytes slab 120 b_in 1 3;
+  let b_out = B.make 5 '.' in
+  Shm.copy_to_bytes slab 120 b_out 1 3;
+  let bytes_ok =
+    both
+      (S.equal (B.to_string b_out) ".y\000z.")
+      (S.equal (Shm.copy_to_string slab 120 3) "y\000z")
+  in
+
+  (* Out-of-bounds checks (negative, end-straddling, overflow). *)
+  let oob1 = raises_invalid_arg (fun (_ : unit) -> Shm.get_u8 slab (-1)) in
+  let oob2 = raises_invalid_arg (fun (_ : unit) -> Shm.get_u32 slab 253) in
+  let oob3 = raises_invalid_arg (fun (_ : unit) -> Shm.set_u64 slab 249 1u64) in
+  let oob4 = raises_invalid_arg (fun (_ : unit) -> Shm.copy_to_string slab 250 10) in
+
+  (* unlink_name seals further opens while existing mappings remain live. *)
+  Shm.unlink_name slab;
+  Shm.unlink_name slab;
+  let sealed_open_fails = raises_sys_error (fun (_ : unit) -> Shm.open_ro tok2) in
+  Shm.set_i32 rw 64 777i32;
+  let still_live_after_unlink = I32.equal (Shm.get_i32 ro 64) 777i32 in
+
+  (* Close is idempotent; closed slab raises Invalid_argument on subsequent accesses. *)
+  Shm.close ro;
+  Shm.close ro;
+  let ro_closed_flag = Shm.is_closed ro in
+  let ro_closed_len = Shm.byte_len ro in
+  let ro_after_close = raises_invalid_arg (fun (_ : unit) -> Shm.get_u8 ro 0) in
+  Shm.close rw;
+  Shm.close slab;
+
+  print_endline (S.concat " " [
+    Core.Bool.to_string bad_zero;
+    Core.Bool.to_string bad_neg;
+    Int.to_string init_len;
+    Core.Bool.to_string init_closed;
+    Core.Bool.to_string init_z;
+    Core.Bool.to_string shared_seen;
+    Core.Bool.to_string ro_write_rejected;
+    Core.Bool.to_string ro_fill_rejected;
+    Core.Bool.to_string ro_blit_dst_rejected;
+  ]);
+  print_endline scalars_ok;
+  print_endline (S.concat " " [
+    s_fill;
+    Core.Bool.to_string s_zeroed;
+    blit_fwd;
+    blit_bwd;
+    Core.Bool.to_string bytes_ok;
+    Core.Bool.to_string oob1;
+    Core.Bool.to_string oob2;
+    Core.Bool.to_string oob3;
+    Core.Bool.to_string oob4;
+    Core.Bool.to_string sealed_open_fails;
+    Core.Bool.to_string still_live_after_unlink;
+    Core.Bool.to_string ro_closed_flag;
+    Int.to_string ro_closed_len;
+    Core.Bool.to_string ro_after_close;
+  ]);
+  [%expect {|
+    true true 256 false true true true true true
+    255 -128 65535 -32768 4294967295 -2147483648 18446744073709551615 -9223372036854775808 1080033280 13846457791838945280
+    AAAAAAAA true ababcdefgh abcdefghgh true true true true true true true true 0 true
+  |}]
+
+let%expect_test "Shm.View modular implicits, with_open_ro local read_only, sub, split_at, and stale view safety" =
+  let res =
+    Shm.with_create 128 (fun s ->
+      let vf : V.t[f32] = V.of_slab s 0 8 in
+      let vi : V.t[i32] = V.of_slab s 32 8 in
+      let loop i =
+        match Int.lt i 8 with
+        | false -> ()
+        | true ->
+          V.set vf i 1.5f32;
+          V.set vi i (I32.of_int (Int.mul (Int.add i 1) 10));
+          loop (Int.add i 1)
+      in
+      loop 0;
+      V.set vf 3 7.25f32;
+      match V.split_at vi 3 with
+      | left, right ->
+        let mid = V.sub vi 2 4 in
+        let l_len = V.length left in
+        let r_len = V.length right in
+        let m_len = V.length mid in
+        let m0 = I32.to_int (V.get mid 0) in
+        let r0 = I32.to_int (V.get right 0) in
+        V.set right 0 999i32;
+        let seen_through_parent = I32.to_int (V.get vi 3) in
+
+        (* Read via with_open_ro (t @ local read_only) and read-only View! *)
+        let ro_sum =
+          Shm.with_open_ro (Shm.token s) (fun ro ->
+            let rv : V.t[i32] = V.of_slab ro 32 8 in
+            match V.split_at rv 4 with
+            | rl, rr ->
+              Int.add (I32.to_int (V.get rl 0)) (I32.to_int (V.get rr 3)))
+        in
+
+        (* Alignment & bounds validation on View.of_slab. *)
+        let bad_align = raises_invalid_arg (fun (_ : unit) -> let _ : V.t[i32] = V.of_slab s 2 4 in ()) in
+        let bad_bounds = raises_invalid_arg (fun (_ : unit) -> let _ : V.t[f64] = V.of_slab s 0 17 in ()) in
+        let bad_overflow = raises_invalid_arg (fun (_ : unit) -> let _ : V.t[f64] = V.of_slab s 0 4611686018427387904 in ()) in
+        let bad_idx = raises_invalid_arg (fun (_ : unit) -> let _ = V.get vf 8 in ()) in
+        let bad_neg_idx = raises_invalid_arg (fun (_ : unit) -> let _ = V.get vf (-1) in ()) in
+        let f3 = U32.to_string (F32.to_bits (V.get vf 3)) in
+        S.concat " " [
+          Int.to_string l_len;
+          Int.to_string r_len;
+          Int.to_string m_len;
+          Int.to_string m0;
+          Int.to_string r0;
+          Int.to_string seen_through_parent;
+          Int.to_string ro_sum;
+          f3;
+          Core.Bool.to_string bad_align;
+          Core.Bool.to_string bad_bounds;
+          Core.Bool.to_string bad_overflow;
+          Core.Bool.to_string bad_idx;
+          Core.Bool.to_string bad_neg_idx;
+        ])
+  in
+  (* Stale view after slab close raises Invalid_argument cleanly instead of crashing. *)
+  let s2 = Shm.create 64 in
+  let stale_v : V.t[i32] = V.of_slab s2 0 4 in
+  V.set stale_v 0 42i32;
+  let before_close = I32.to_int (V.get stale_v 0) in
+  Shm.close s2;
+  let stale_get = raises_invalid_arg (fun (_ : unit) -> V.get stale_v 0) in
+  let stale_set = raises_invalid_arg (fun (_ : unit) -> V.set stale_v 0 1i32) in
+  let stale_sub = raises_invalid_arg (fun (_ : unit) -> V.sub stale_v 0 2) in
+  let stale_split = raises_invalid_arg (fun (_ : unit) -> V.split_at stale_v 2) in
+
+  (* open_ro view runtime write guard. *)
+  let s3 = Shm.create 64 in
+  let ro3 = Shm.open_ro (Shm.token s3) in
+  let ro_v : V.t[i32] = V.of_slab ro3 0 4 in
+  let ro_v_set_rejected = raises_invalid_arg (fun (_ : unit) -> V.set ro_v 0 5i32) in
+  Shm.close ro3;
+  Shm.close s3;
+
+  print_endline res;
+  print_endline (S.concat " " [
+    Int.to_string before_close;
+    Core.Bool.to_string stale_get;
+    Core.Bool.to_string stale_set;
+    Core.Bool.to_string stale_sub;
+    Core.Bool.to_string stale_split;
+    Core.Bool.to_string ro_v_set_rejected;
+  ]);
+  [%expect {|
+    3 5 4 30 40 999 90 1088946176 true true true true true
+    42 true true true true true
+  |}]
+
+let shm_fill_task = P.task "shm_test_fill" (fun (arg : Shm.token * int * int) ->
+  match arg with
+  | tok, start, count ->
+    Shm.with_open_rw tok (fun s ->
+      let v : V.t[i32] = V.of_slab s 0 (Int.add start count) in
+      let slice = V.sub v start count in
+      let loop i =
+        match Int.lt i count with
+        | false -> ()
+        | true ->
+          V.set slice i (I32.of_int (Int.mul (Int.add start i) 3));
+          loop (Int.add i 1)
+      in
+      loop 0;
+      count))
+
+let%expect_test "Shm + Parallel.Pool inline round-trip with Token_wire" =
+  let _ = shm_fill_task in
+  P.with_inline_pool (fun pool ->
+    Shm.with_create 64 (fun slab ->
+      let tok = Shm.token slab in
+      let h1 = P.submit pool shm_fill_task (tok, 0, 4) in
+      let h2 = P.submit pool shm_fill_task (tok, 4, 4) in
+      let pc = P.pending_count pool in
+      let _ = P.poll pool in
+      let r1 = P.take_ready pool h1 in
+      let r2 = P.try_await pool h2 in
+      let pc_after = P.pending_count pool in
+      let v : V.t[i32] = V.of_slab slab 0 8 in
+      print_endline (S.concat " " [
+        Int.to_string pc;
+        Int.to_string pc_after;
+        (match r1 with Some (Ok n) -> Int.to_string n | _ -> "bad1");
+        (match r2 with Some (Ok n) -> Int.to_string n | _ -> "bad2");
+        Int.to_string (I32.to_int (V.get v 0));
+        Int.to_string (I32.to_int (V.get v 3));
+        Int.to_string (I32.to_int (V.get v 7));
+      ])));
+  [%expect {| 2 0 4 4 0 9 21 |}]
+
+let%expect_test "Shm IEEE-754 special values and len=0 bulk ops on closed and read-only slabs" =
+  Shm.with_create 128 (fun slab ->
+    (* IEEE-754 special f32 bit patterns: -0.0, +inf, -inf, min subnormal, custom qNaN payload. *)
+    let f32_neg0 = 2147483648u32 in
+    let f32_pinf = 2139095040u32 in
+    let f32_ninf = 4286578688u32 in
+    let f32_subn = 1u32 in
+    let f32_qnan = 2143289345u32 in
+    Shm.set_f32 slab 0 (F32.of_bits f32_neg0);
+    Shm.set_f32 slab 4 (F32.of_bits f32_pinf);
+    Shm.set_f32 slab 8 (F32.of_bits f32_ninf);
+    Shm.set_f32 slab 12 (F32.of_bits f32_subn);
+    Shm.set_f32 slab 16 (F32.of_bits f32_qnan);
+
+    (* IEEE-754 special f64 bit patterns: -0.0, +inf, -inf, min subnormal, custom qNaN payload. *)
+    let f64_neg0 = 9223372036854775808u64 in
+    let f64_pinf = 9218868437227405312u64 in
+    let f64_ninf = 18442240474082181120u64 in
+    let f64_subn = 1u64 in
+    let f64_qnan = 9221120237041090561u64 in
+    Shm.set_f64 slab 24 (F64.of_bits f64_neg0);
+    Shm.set_f64 slab 32 (F64.of_bits f64_pinf);
+    Shm.set_f64 slab 40 (F64.of_bits f64_ninf);
+    Shm.set_f64 slab 48 (F64.of_bits f64_subn);
+    Shm.set_f64 slab 56 (F64.of_bits f64_qnan);
+
+    let f32_exact =
+      both
+        (both (U32.equal (F32.to_bits (Shm.get_f32 slab 0)) f32_neg0)
+              (U32.equal (F32.to_bits (Shm.get_f32 slab 4)) f32_pinf))
+        (both (U32.equal (F32.to_bits (Shm.get_f32 slab 8)) f32_ninf)
+              (both (U32.equal (F32.to_bits (Shm.get_f32 slab 12)) f32_subn)
+                    (U32.equal (F32.to_bits (Shm.get_f32 slab 16)) f32_qnan)))
+    in
+    let f64_exact =
+      both
+        (both (U64.equal (F64.to_bits (Shm.get_f64 slab 24)) f64_neg0)
+              (U64.equal (F64.to_bits (Shm.get_f64 slab 32)) f64_pinf))
+        (both (U64.equal (F64.to_bits (Shm.get_f64 slab 40)) f64_ninf)
+              (both (U64.equal (F64.to_bits (Shm.get_f64 slab 48)) f64_subn)
+                    (U64.equal (F64.to_bits (Shm.get_f64 slab 56)) f64_qnan)))
+    in
+
+    (* len = 0 bulk ops on open read-only slab: writes rejected, reads succeed. *)
+    let ro = Shm.open_ro (Shm.token slab) in
+    let bs = B.create 4 in
+    let ro_z_fill0 = raises_invalid_arg (fun (_ : unit) -> Shm.fill_zero ro 0 0) in
+    let ro_z_fill8 = raises_invalid_arg (fun (_ : unit) -> Shm.fill_u8 ro 0 0 1u8) in
+    let ro_z_blit_dst = raises_invalid_arg (fun (_ : unit) -> Shm.blit slab 0 ro 0 0) in
+    let ro_z_from_str = raises_invalid_arg (fun (_ : unit) -> Shm.copy_from_string ro 0 "" 0 0) in
+    let ro_z_from_bytes = raises_invalid_arg (fun (_ : unit) -> Shm.copy_from_bytes ro 0 bs 0 0) in
+    let ro_z_to_str = S.equal (Shm.copy_to_string ro 0 0) "" in
+    Shm.blit ro 0 slab 0 0;
+    Shm.copy_to_bytes ro 0 bs 0 0;
+
+    (* len = 0 bulk ops on closed slab: ALL ops rejected. *)
+    Shm.close ro;
+    let cl_z_fill0 = raises_invalid_arg (fun (_ : unit) -> Shm.fill_zero ro 0 0) in
+    let cl_z_fill8 = raises_invalid_arg (fun (_ : unit) -> Shm.fill_u8 ro 0 0 1u8) in
+    let cl_z_blit_src = raises_invalid_arg (fun (_ : unit) -> Shm.blit ro 0 slab 0 0) in
+    let cl_z_blit_dst = raises_invalid_arg (fun (_ : unit) -> Shm.blit slab 0 ro 0 0) in
+    let cl_z_from_str = raises_invalid_arg (fun (_ : unit) -> Shm.copy_from_string ro 0 "" 0 0) in
+    let cl_z_to_str = raises_invalid_arg (fun (_ : unit) -> Shm.copy_to_string ro 0 0) in
+    let cl_z_from_bytes = raises_invalid_arg (fun (_ : unit) -> Shm.copy_from_bytes ro 0 bs 0 0) in
+    let cl_z_to_bytes = raises_invalid_arg (fun (_ : unit) -> Shm.copy_to_bytes ro 0 bs 0 0) in
+
+    print_endline (S.concat " " [
+      Core.Bool.to_string f32_exact;
+      Core.Bool.to_string f64_exact;
+      Core.Bool.to_string ro_z_fill0;
+      Core.Bool.to_string ro_z_fill8;
+      Core.Bool.to_string ro_z_blit_dst;
+      Core.Bool.to_string ro_z_from_str;
+      Core.Bool.to_string ro_z_from_bytes;
+      Core.Bool.to_string ro_z_to_str;
+      Core.Bool.to_string cl_z_fill0;
+      Core.Bool.to_string cl_z_fill8;
+      Core.Bool.to_string cl_z_blit_src;
+      Core.Bool.to_string cl_z_blit_dst;
+      Core.Bool.to_string cl_z_from_str;
+      Core.Bool.to_string cl_z_to_str;
+      Core.Bool.to_string cl_z_from_bytes;
+      Core.Bool.to_string cl_z_to_bytes;
+    ]));
+  [%expect {| true true true true true true true true true true true true true true true true |}]

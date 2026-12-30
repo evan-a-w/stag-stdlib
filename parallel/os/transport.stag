@@ -101,7 +101,8 @@ let main table_sig (h : handler) entry =
 
 type queued_job = {
   id : int;
-  frame : string;
+  frame : ptr[string];
+  cancelled : ptr[bool];
   attempts_left : int;
 }
 
@@ -123,6 +124,7 @@ type busy_entry =
 
 type recv_step =
   | Recv_no_busy
+  | Recv_timeout
   | Recv_again
   | Recv_hit of int * result[unit, error]
 
@@ -145,6 +147,7 @@ type worker_pool = {
   (* Workers whose close returned Error; kept in [all_workers] and retried until close succeeds. *)
   retiring : H.t[int, P.worker];
   queue : Q.t[queued_job];
+  queued_by_id : H.t[int, queued_job];
   pending : H.t[int, unit];
   completed : H.t[int, result[string, error]];
 }
@@ -246,6 +249,7 @@ let close_workers (pool : worker_pool) =
     Q.clear pool.idle;
     H.clear pool.busy;
     Q.clear pool.queue;
+    H.clear pool.queued_by_id;
     H.clear pool.pending;
     H.clear pool.completed;
     pool.pending_map_slots.* <- 0;
@@ -330,6 +334,7 @@ let create workers table_sig (h : handler) =
           busy = H.create 16;
           retiring = H.create 8;
           queue = Q.create ();
+          queued_by_id = H.create 32;
           pending = H.create 32;
           completed = H.create 32;
         }
@@ -344,12 +349,29 @@ let check_inline_open (pool : inline_pool) op =
   | true -> raise (Invalid_argument (S.concat "" ["Parallel.Pool."; op; ": pool is closed"]))
   | false -> ()
 
+let drop_cancelled_queue_head (pool : worker_pool) =
+  let loop (_ : unit) =
+    match Q.peek pool.queue with
+    | Some job ->
+      (match job.cancelled.* with
+       | true ->
+         let _ = Q.dequeue pool.queue in
+         loop ()
+       | false -> ())
+    | None -> ()
+  in
+  loop ()
+
 let fail_all_queued (pool : worker_pool) reason =
   let loop (_ : unit) =
     match Q.dequeue pool.queue with
     | None -> ()
     | Some job ->
-      H.set pool.completed job.id (Error (Worker_failed reason));
+      (match job.cancelled.* with
+       | true -> ()
+       | false ->
+         H.remove pool.queued_by_id job.id;
+         H.set pool.completed job.id (Error (Worker_failed reason)));
       loop ()
   in
   loop ()
@@ -366,7 +388,7 @@ let try_respawn (pool : worker_pool) =
     | Error _ -> false
 
 let has_unstarted_work (pool : worker_pool) =
-  match Q.is_empty pool.queue with
+  match H.is_empty pool.queued_by_id with
   | false -> true
   | true -> Int.gt pool.pending_map_slots.* 0
 
@@ -444,15 +466,28 @@ let send_buf_to_idle (pool : worker_pool) job_id (tx : P.buf) attempts_left =
 
 let dispatch_queued (pool : worker_pool) =
   let loop (_ : unit) =
+    drop_cancelled_queue_head pool;
     match Q.is_empty pool.queue, Q.is_empty pool.idle with
     | false, false ->
       (match Q.dequeue pool.queue with
        | None -> ()
        | Some job ->
-         P.buf_set_string pool.dispatch_tx job.frame;
-         (match send_buf_to_idle pool job.id pool.dispatch_tx job.attempts_left with
-          | Sent | Send_failed -> ()
-          | No_idle rem -> Q.enqueue pool.queue {id = job.id; frame = job.frame; attempts_left = rem});
+         (match job.cancelled.* with
+          | true -> ()
+          | false ->
+            H.remove pool.queued_by_id job.id;
+            P.buf_set_string pool.dispatch_tx job.frame.*;
+            (match send_buf_to_idle pool job.id pool.dispatch_tx job.attempts_left with
+             | Sent | Send_failed -> ()
+             | No_idle rem ->
+               let requeued = {
+                 id = job.id;
+                 frame = job.frame;
+                 cancelled = job.cancelled;
+                 attempts_left = rem;
+               } in
+               Q.enqueue pool.queue requeued;
+               H.set pool.queued_by_id job.id requeued));
          loop ())
     | false, true ->
       (match maybe_respawn pool with
@@ -517,12 +552,15 @@ let find_id_index target ids =
    [Submit_job] and [Map_slot] entries across all nesting levels). When the
    completed worker matches the caller's direct target ([direct_submit_id],
    [direct_wait_ids], or [direct_map_id]), leaves its reply bytes directly
-   inside [rx] (zero string copy) and returns [Recv_hit]. Otherwise stashes the
-   reply into the owning completion table/queue and returns [Recv_again]. *)
+   inside [rx] (zero string copy) and returns [Recv_hit]. When [timeout_ms >= 0]
+   and the OS reports no ready event before the timeout, returns [Recv_timeout].
+   Otherwise stashes the reply into the owning completion table/queue (or drops
+   it cleanly if the submitted job was soft-cancelled) and returns [Recv_again]. *)
 let recv_busy_one
     (pool : worker_pool)
     (ids_buf : P.buf)
     (rx : P.buf)
+    (timeout_ms : int)
     (direct_submit_id : int)
     (direct_wait_ids : list[int])
     (direct_map_id : int) =
@@ -548,17 +586,22 @@ let recv_busy_one
           H.remove pool.busy wid;
           drop_worker ();
           let _ = maybe_respawn pool in
-          (match Int.equal job_id direct_submit_id with
-           | true -> Recv_hit (job_id, Error err)
-           | false ->
-             let idx = find_id_index job_id direct_wait_ids in
-             match Int.ge idx 0 with
+          (match H.mem pool.pending job_id with
+           | false -> Recv_again
+           | true ->
+             match Int.equal job_id direct_submit_id with
              | true ->
                H.remove pool.pending job_id;
-               Recv_hit (idx, Error err)
+               Recv_hit (job_id, Error err)
              | false ->
-               H.set pool.completed job_id (Error err);
-               Recv_again)
+               let idx = find_id_index job_id direct_wait_ids in
+               match Int.ge idx 0 with
+               | true ->
+                 H.remove pool.pending job_id;
+                 Recv_hit (idx, Error err)
+               | false ->
+                 H.set pool.completed job_id (Error err);
+                 Recv_again)
         | Some (_, Map_slot (ms, slot)) ->
           H.remove pool.busy wid;
           drop_worker ();
@@ -575,9 +618,12 @@ let recv_busy_one
       dispatch_queued pool;
       step
     in
-    match P.worker_recv_any_buf ids_buf (-1) rx with
+    match P.worker_recv_any_buf ids_buf timeout_ms rx with
     | Error msg -> raise (Sys_error msg)
-    | Ok None -> Recv_again
+    | Ok None ->
+      (match Int.ge timeout_ms 0 with
+       | true -> Recv_timeout
+       | false -> Recv_again)
     | Ok (Some (w, P.Recv_message)) ->
       let wid = P.worker_id w in
       let step =
@@ -588,17 +634,22 @@ let recv_busy_one
         | Some (_, Submit_job job_id) ->
           H.remove pool.busy wid;
           release_worker pool w;
-          (match Int.equal job_id direct_submit_id with
-           | true -> Recv_hit (job_id, Ok ())
-           | false ->
-             let idx = find_id_index job_id direct_wait_ids in
-             match Int.ge idx 0 with
+          (match H.mem pool.pending job_id with
+           | false -> Recv_again
+           | true ->
+             match Int.equal job_id direct_submit_id with
              | true ->
                H.remove pool.pending job_id;
-               Recv_hit (idx, Ok ())
+               Recv_hit (job_id, Ok ())
              | false ->
-               H.set pool.completed job_id (Ok (P.buf_to_string rx));
-               Recv_again)
+               let idx = find_id_index job_id direct_wait_ids in
+               match Int.ge idx 0 with
+               | true ->
+                 H.remove pool.pending job_id;
+                 Recv_hit (idx, Ok ())
+               | false ->
+                 H.set pool.completed job_id (Ok (P.buf_to_string rx));
+                 Recv_again)
         | Some (_, Map_slot (ms, slot)) ->
           H.remove pool.busy wid;
           release_worker pool w;
@@ -623,6 +674,7 @@ let submit_buf_workers (pool : worker_pool) (tx : P.buf) =
   let id = pool.next_id.* in
   pool.next_id.* <- Int.add id 1;
   H.set pool.pending id ();
+  drop_cancelled_queue_head pool;
   let outcome =
     match Q.is_empty pool.queue with
     | true ->
@@ -635,7 +687,14 @@ let submit_buf_workers (pool : worker_pool) (tx : P.buf) =
   (match outcome with
    | Sent | Send_failed -> ()
    | No_idle rem ->
-     Q.enqueue pool.queue {id = id; frame = P.buf_to_string tx; attempts_left = rem};
+     let qj = {
+       id = id;
+       frame = Ptr.make (P.buf_to_string tx);
+       cancelled = Ptr.make false;
+       attempts_left = rem;
+     } in
+     Q.enqueue pool.queue qj;
+     H.set pool.queued_by_id id qj;
      dispatch_queued pool);
   id
 
@@ -655,37 +714,43 @@ let submit_buf (pool : raw_pool) (tx : P.buf) =
     | res -> release_to ip.closed ip.buf_pool rx; res
     | exception e -> release_to ip.closed ip.buf_pool rx; raise e
 
+let consume_completed (pool : worker_pool) id (rx : P.buf) =
+  match H.find pool.completed id with
+  | None -> None
+  | Some (Ok frame) ->
+    H.remove pool.completed id;
+    H.remove pool.pending id;
+    P.buf_set_string rx frame;
+    Some (Ok ())
+  | Some (Error e) ->
+    H.remove pool.completed id;
+    H.remove pool.pending id;
+    Some (Error e)
+
+let bad_handle_msg op =
+  S.concat "" ["Parallel.Pool."; op; ": unknown, already-consumed, or cancelled handle"]
+
 let await_buf_workers (pool : worker_pool) id (rx : P.buf) =
   check_open pool "await";
   (match H.mem pool.pending id with
    | true -> ()
-   | false -> raise (Invalid_argument "Parallel.Pool.await: unknown or already-awaited handle"));
+   | false -> raise (Invalid_argument (bad_handle_msg "await")));
   let ids_buf = acquire_from pool.buf_pool 256 in
   let loop (_ : unit) =
-    match H.find pool.completed id with
-    | Some (Ok frame) ->
-      H.remove pool.completed id;
-      H.remove pool.pending id;
-      P.buf_set_string rx frame;
-      Ok ()
-    | Some (Error e) ->
-      H.remove pool.completed id;
-      H.remove pool.pending id;
-      Error e
+    match consume_completed pool id rx with
+    | Some res -> res
     | None ->
       dispatch_queued pool;
-      match H.find pool.completed id with
-      | Some _ -> loop ()
+      match consume_completed pool id rx with
+      | Some res -> res
       | None ->
-        match recv_busy_one pool ids_buf rx id [] (-1) with
-        | Recv_hit (_, res) ->
-          H.remove pool.pending id;
-          res
-        | Recv_again -> loop ()
+        match recv_busy_one pool ids_buf rx (-1) id [] (-1) with
+        | Recv_hit (_, res) -> res
+        | Recv_again | Recv_timeout -> loop ()
         | Recv_no_busy ->
           dispatch_queued pool;
-          match H.find pool.completed id with
-          | Some _ -> loop ()
+          match consume_completed pool id rx with
+          | Some res -> res
           | None ->
             H.remove pool.pending id;
             Error (Worker_failed (unavailable_workers_reason pool))
@@ -700,14 +765,128 @@ let await_buf (pool : raw_pool) id (rx : P.buf) =
   | Inline ip ->
     check_inline_open ip "await";
     match H.find ip.results id with
-    | None -> raise (Invalid_argument "Parallel.Pool.await: unknown or already-awaited handle")
+    | None -> raise (Invalid_argument (bad_handle_msg "await"))
     | Some frame ->
       H.remove ip.results id;
       P.buf_set_string rx frame;
       Ok ()
 
-let wait_any_buf_workers (pool : worker_pool) ids (rx : P.buf) =
-  check_open pool "wait_any";
+let poll_workers (pool : worker_pool) =
+  check_open pool "poll";
+  let before = H.length pool.completed in
+  dispatch_queued pool;
+  let ids_buf = acquire_from pool.buf_pool 256 in
+  let rx = acquire_from pool.buf_pool 4096 in
+  let release (_ : unit) =
+    release_to pool.closed pool.buf_pool ids_buf;
+    release_to pool.closed pool.buf_pool rx
+  in
+  let loop (_ : unit) =
+    match recv_busy_one pool ids_buf rx 0 (-1) [] (-1) with
+    | Recv_again -> loop ()
+    | Recv_timeout | Recv_no_busy | Recv_hit (_, _) -> ()
+  in
+  match loop () with
+  | () ->
+    dispatch_queued pool;
+    retire_excess_idle pool;
+    release ();
+    Int.sub (H.length pool.completed) before
+  | exception e ->
+    release ();
+    raise e
+
+let poll (pool : raw_pool) =
+  match pool with
+  | Workers wp -> poll_workers wp
+  | Inline ip ->
+    check_inline_open ip "poll";
+    0
+
+let take_ready_buf_workers (pool : worker_pool) id (rx : P.buf) =
+  check_open pool "take_ready";
+  (match H.mem pool.pending id with
+   | true -> ()
+   | false -> raise (Invalid_argument (bad_handle_msg "take_ready")));
+  consume_completed pool id rx
+
+let take_ready_buf (pool : raw_pool) id (rx : P.buf) =
+  match pool with
+  | Workers wp -> take_ready_buf_workers wp id rx
+  | Inline ip ->
+    check_inline_open ip "take_ready";
+    match H.find ip.results id with
+    | None -> raise (Invalid_argument (bad_handle_msg "take_ready"))
+    | Some frame ->
+      H.remove ip.results id;
+      P.buf_set_string rx frame;
+      Some (Ok ())
+
+let try_await_buf_workers (pool : worker_pool) id (rx : P.buf) =
+  check_open pool "try_await";
+  (match H.mem pool.pending id with
+   | true -> ()
+   | false -> raise (Invalid_argument (bad_handle_msg "try_await")));
+  match consume_completed pool id rx with
+  | Some res -> Some res
+  | None ->
+    let ids_buf = acquire_from pool.buf_pool 256 in
+    let loop (_ : unit) =
+      match consume_completed pool id rx with
+      | Some res -> Some res
+      | None ->
+        dispatch_queued pool;
+        match consume_completed pool id rx with
+        | Some res -> Some res
+        | None ->
+          match recv_busy_one pool ids_buf rx 0 id [] (-1) with
+          | Recv_hit (_, res) -> Some res
+          | Recv_again -> loop ()
+          | Recv_timeout -> None
+          | Recv_no_busy ->
+            dispatch_queued pool;
+            match consume_completed pool id rx with
+            | Some res -> Some res
+            | None ->
+              match H.is_empty pool.busy with
+              | false -> loop ()
+              | true ->
+                H.remove pool.pending id;
+                Some (Error (Worker_failed (unavailable_workers_reason pool)))
+    in
+    match loop () with
+    | res -> release_to pool.closed pool.buf_pool ids_buf; res
+    | exception e -> release_to pool.closed pool.buf_pool ids_buf; raise e
+
+let try_await_buf (pool : raw_pool) id (rx : P.buf) =
+  match pool with
+  | Workers wp -> try_await_buf_workers wp id rx
+  | Inline ip ->
+    check_inline_open ip "try_await";
+    match H.find ip.results id with
+    | None -> raise (Invalid_argument (bad_handle_msg "try_await"))
+    | Some frame ->
+      H.remove ip.results id;
+      P.buf_set_string rx frame;
+      Some (Ok ())
+
+let max_timeout_ms_ns_safe = 9223372036854
+
+let remaining_timeout_ms start_ns limit_ns =
+  let raw_elapsed = Int.sub (P.monotonic_ns ()) start_ns in
+  let elapsed_ns = Core.Int.max 0 raw_elapsed in
+  let left_ns = Int.sub limit_ns elapsed_ns in
+  match Int.le left_ns 0 with
+  | true -> 0
+  | false ->
+    let whole = Int.div left_ns 1000000 in
+    let rem = Int.rem left_ns 1000000 in
+    match Int.equal rem 0 with
+    | true -> whole
+    | false -> Int.add whole 1
+
+let wait_any_timeout_buf_workers (pool : worker_pool) op timeout_ms ids (rx : P.buf) =
+  check_open pool op;
   match ids with
   | [] -> None
   | _ ->
@@ -715,49 +894,84 @@ let wait_any_buf_workers (pool : worker_pool) ids (rx : P.buf) =
       (fun id ->
          match H.mem pool.pending id with
          | true -> ()
-         | false ->
-           raise (Invalid_argument "Parallel.Pool.wait_any: unknown or already-awaited handle"))
+         | false -> raise (Invalid_argument (bad_handle_msg op)))
       ids;
     let ids_buf = acquire_from pool.buf_pool 256 in
-    let loop (_ : unit) =
+    let start_ns =
+      match Int.gt timeout_ms 0 with
+      | true -> P.monotonic_ns ()
+      | false -> 0
+    in
+    let limit_ns =
+      match Int.gt timeout_ms 0 with
+      | false -> 0
+      | true ->
+        let clamped = Core.Int.min timeout_ms max_timeout_ms_ns_safe in
+        Int.mul clamped 1000000
+    in
+    let take_first_completed (_ : unit) =
       match find_completed_index pool ids with
-      | Some (idx, id, Ok frame) ->
-        H.remove pool.completed id;
-        H.remove pool.pending id;
-        P.buf_set_string rx frame;
-        Some (idx, Ok ())
-      | Some (idx, id, Error e) ->
-        H.remove pool.completed id;
-        H.remove pool.pending id;
-        Some (idx, Error e)
+      | None -> None
+      | Some (idx, id, _) ->
+        match consume_completed pool id rx with
+        | Some res -> Some (idx, res)
+        | None -> None
+    in
+    let loop first_step =
+      match take_first_completed () with
+      | Some hit -> Some hit
       | None ->
         dispatch_queued pool;
-        match find_completed_index pool ids with
-        | Some _ -> loop ()
+        match take_first_completed () with
+        | Some hit -> Some hit
         | None ->
-          match recv_busy_one pool ids_buf rx (-1) ids (-1) with
-          | Recv_hit (idx, res) -> Some (idx, res)
-          | Recv_again -> loop ()
-          | Recv_no_busy ->
-            dispatch_queued pool;
-            match find_completed_index pool ids with
-            | Some _ -> loop ()
-            | None ->
-              match ids with
-              | [] -> None
-              | Cons *(first, _) ->
-                H.remove pool.pending first;
-                Some (0, Error (Worker_failed (unavailable_workers_reason pool)))
+          let step_ms =
+            match Int.lt timeout_ms 0 with
+            | true -> -1
+            | false ->
+              match Int.equal timeout_ms 0 with
+              | true -> 0
+              | false -> remaining_timeout_ms start_ns limit_ns
+          in
+          match Int.gt timeout_ms 0, Int.equal step_ms 0, first_step with
+          | true, true, false -> None
+          | _ ->
+            match recv_busy_one pool ids_buf rx step_ms (-1) ids (-1) with
+            | Recv_hit (idx, res) -> Some (idx, res)
+            | Recv_again -> loop false
+            | Recv_timeout ->
+              (match Int.equal timeout_ms 0 with
+               | true -> None
+               | false ->
+                 match Int.gt timeout_ms 0 with
+                 | false -> loop false
+                 | true ->
+                   match Int.equal (remaining_timeout_ms start_ns limit_ns) 0 with
+                   | true -> None
+                   | false -> loop false)
+            | Recv_no_busy ->
+              dispatch_queued pool;
+              match take_first_completed () with
+              | Some hit -> Some hit
+              | None ->
+                match H.is_empty pool.busy with
+                | false -> loop false
+                | true ->
+                  match ids with
+                  | [] -> None
+                  | Cons *(first, _) ->
+                    H.remove pool.pending first;
+                    Some (0, Error (Worker_failed (unavailable_workers_reason pool)))
     in
-    match loop () with
+    match loop true with
     | res -> release_to pool.closed pool.buf_pool ids_buf; res
     | exception e -> release_to pool.closed pool.buf_pool ids_buf; raise e
 
-let wait_any_buf (pool : raw_pool) ids (rx : P.buf) =
+let wait_any_timeout_buf (pool : raw_pool) op timeout_ms ids (rx : P.buf) =
   match pool with
-  | Workers wp -> wait_any_buf_workers wp ids rx
+  | Workers wp -> wait_any_timeout_buf_workers wp op timeout_ms ids rx
   | Inline ip ->
-    check_inline_open ip "wait_any";
+    check_inline_open ip op;
     match ids with
     | [] -> None
     | Cons *(first, _) ->
@@ -765,13 +979,52 @@ let wait_any_buf (pool : raw_pool) ids (rx : P.buf) =
         (fun id ->
            match H.mem ip.results id with
            | true -> ()
-           | false ->
-             raise (Invalid_argument "Parallel.Pool.wait_any: unknown or already-awaited handle"))
+           | false -> raise (Invalid_argument (bad_handle_msg op)))
         ids;
       let frame = H.find_exn ip.results first in
       H.remove ip.results first;
       P.buf_set_string rx frame;
       Some (0, Ok ())
+
+let wait_any_buf (pool : raw_pool) ids (rx : P.buf) =
+  wait_any_timeout_buf pool "wait_any" (-1) ids rx
+
+let cancel_workers (pool : worker_pool) id =
+  check_open pool "cancel";
+  (match H.mem pool.pending id with
+   | true -> ()
+   | false -> raise (Invalid_argument (bad_handle_msg "cancel")));
+  H.remove pool.pending id;
+  match H.mem pool.completed id with
+  | true -> H.remove pool.completed id
+  | false ->
+    match H.find pool.queued_by_id id with
+    | Some qj ->
+      qj.cancelled.* <- true;
+      qj.frame.* <- "";
+      H.remove pool.queued_by_id id;
+      drop_cancelled_queue_head pool;
+      retire_excess_idle pool
+    | None -> ()
+
+let cancel (pool : raw_pool) id =
+  match pool with
+  | Workers wp -> cancel_workers wp id
+  | Inline ip ->
+    check_inline_open ip "cancel";
+    match H.mem ip.results id with
+    | false ->
+      raise (Invalid_argument "Parallel.Pool.cancel: unknown, already-consumed, or cancelled handle")
+    | true -> H.remove ip.results id
+
+let pending_count (pool : raw_pool) =
+  match pool with
+  | Workers wp ->
+    check_open wp "pending_count";
+    H.length wp.pending
+  | Inline ip ->
+    check_inline_open ip "pending_count";
+    H.length ip.results
 
 (* Batch map over [n] slots: leases reusable tx/rx/ids buffers from the pool
    freelist and receives matching replies directly into [rx] without copying
@@ -934,14 +1187,14 @@ let map_buf_workers (pool : worker_pool) n (encode_slot @ local) (decode_slot @ 
             match Int.equal remaining.* 0 with
             | true -> ()
             | false ->
-              match recv_busy_one pool ids_buf rx (-1) [] ms.id with
+              match recv_busy_one pool ids_buf rx (-1) (-1) [] ms.id with
               | Recv_hit (slot, Ok ()) ->
                 remaining.* <- Int.sub remaining.* 1;
                 decode_slot slot (Ok rx)
               | Recv_hit (slot, Error err) ->
                 remaining.* <- Int.sub remaining.* 1;
                 decode_slot slot (Error err)
-              | Recv_again -> ()
+              | Recv_again | Recv_timeout -> ()
               | Recv_no_busy ->
                 match ensure_idle_for_map () with
                 | true -> ()

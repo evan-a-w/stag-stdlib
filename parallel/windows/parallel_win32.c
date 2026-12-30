@@ -1364,6 +1364,11 @@ int64_t parallel_worker_recv_any_buf(int64_t ids_buf_h, int64_t timeout_ms,
   int64_t ret = (int64_t)err;
   if (err) goto done;
 
+  /* Bound zero-timeout IOCP packet draining so continuous traffic on other
+     workers (or multi-chunk streaming pipes) cannot starve timeout_ms = 0. */
+  size_t zero_packets = 0;
+  const size_t max_zero_packets = count < 16 ? 64 : count * 4;
+
   for (;;) {
     /* Pass 1: deliver any already-complete frame (or frame protocol error)
        before reporting exit events, matching POSIX semantics. */
@@ -1404,6 +1409,10 @@ int64_t parallel_worker_recv_any_buf(int64_t ids_buf_h, int64_t timeout_ms,
 
     DWORD wait_ms = INFINITE;
     if (timeout_ms == 0) {
+      if (zero_packets >= max_zero_packets) {
+        ret = missing;
+        goto done;
+      }
       wait_ms = 0;
     } else if (timeout_ms > 0) {
       if (deadline_remaining_ms(&d, &wait_ms) == deadline_expired) {
@@ -1435,6 +1444,7 @@ int64_t parallel_worker_recv_any_buf(int64_t ids_buf_h, int64_t timeout_ms,
     DWORD io_err = ok ? 0 : GetLastError();
     handle_iocp_packet((struct win_worker *)(uintptr_t)key, ov, transferred,
                        io_err, NULL);
+    if (timeout_ms == 0) ++zero_packets;
   }
 
 done:

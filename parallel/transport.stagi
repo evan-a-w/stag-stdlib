@@ -42,7 +42,13 @@ val acquire_buf : raw_pool -> buf
 val release_buf : raw_pool -> buf -> unit
 val submit_buf : raw_pool -> buf -> job_id
 val await_buf : raw_pool -> job_id -> buf -> result[unit, error]
+val poll : raw_pool -> int
+val try_await_buf : raw_pool -> job_id -> buf -> option[result[unit, error]]
+val take_ready_buf : raw_pool -> job_id -> buf -> option[result[unit, error]]
 val wait_any_buf : raw_pool -> list[job_id] -> buf -> option[int * result[unit, error]]
+val wait_any_timeout_buf : raw_pool -> string -> int -> list[job_id] -> buf -> option[int * result[unit, error]]
+val cancel : raw_pool -> job_id -> unit
+val pending_count : raw_pool -> int
 val map_buf :
   raw_pool ->
   int ->

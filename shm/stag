@@ -1,0 +1,9 @@
+(library (name shm) (libraries parallel)
+ (select sys
+  ((native posix) (implementation os/sys.stag)
+    (c_sources posix/shm_posix.c os/shm_access.c) (c_libraries pthread))
+  ((native windows) (implementation os/sys.stag)
+    (c_sources windows/shm_win32.c os/shm_access.c) (c_libraries bcrypt))
+  ((js node) (implementation portable/sys.stag))
+  ((js browser) (implementation portable/sys.stag))
+  ((interpreter) (implementation portable/sys.stag))))

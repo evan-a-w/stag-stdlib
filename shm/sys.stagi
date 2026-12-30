@@ -1,0 +1,33 @@
+type handle
+
+val create : int -> result[handle * string, string]
+val open_slab : string -> int -> bool -> result[handle, string]
+val unlink_name : handle @ _[<= writable] -> result[unit, string]
+val close : handle -> result[unit, string]
+
+val get_u8 : handle @ _ -> int -> u8
+val set_u8 : handle @ _[<= writable] -> int -> u8 -> unit
+val get_i8 : handle @ _ -> int -> i8
+val set_i8 : handle @ _[<= writable] -> int -> i8 -> unit
+val get_u16 : handle @ _ -> int -> u16
+val set_u16 : handle @ _[<= writable] -> int -> u16 -> unit
+val get_i16 : handle @ _ -> int -> i16
+val set_i16 : handle @ _[<= writable] -> int -> i16 -> unit
+val get_u32 : handle @ _ -> int -> u32
+val set_u32 : handle @ _[<= writable] -> int -> u32 -> unit
+val get_i32 : handle @ _ -> int -> i32
+val set_i32 : handle @ _[<= writable] -> int -> i32 -> unit
+val get_u64 : handle @ _ -> int -> u64
+val set_u64 : handle @ _[<= writable] -> int -> u64 -> unit
+val get_i64 : handle @ _ -> int -> i64
+val set_i64 : handle @ _[<= writable] -> int -> i64 -> unit
+val get_f32 : handle @ _ -> int -> f32
+val set_f32 : handle @ _[<= writable] -> int -> f32 -> unit
+val get_f64 : handle @ _ -> int -> f64
+val set_f64 : handle @ _[<= writable] -> int -> f64 -> unit
+
+val fill_zero : handle @ _[<= writable] -> int -> int -> unit
+val fill_u8 : handle @ _[<= writable] -> int -> int -> u8 -> unit
+val blit : handle @ _ -> int -> handle @ _[<= writable] -> int -> int -> unit
+val copy_from_string : handle @ _[<= writable] -> int -> string @ _ -> int -> int -> unit
+val copy_to_string : handle @ _ -> int -> int -> string
