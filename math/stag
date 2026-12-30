@@ -1,1 +1,7 @@
-(library (name math) (compiled_only) (c_sources math_ffi.c) (c_libraries m))
+(library (name math) (compiled_only) (c_sources math_ffi.c)
+ (select scalar
+  ((native posix) (implementation shared/scalar.stag) (c_libraries m))
+  ((native windows) (implementation shared/scalar.stag))
+  ((js node) (implementation shared/scalar.stag))
+  ((js browser) (implementation shared/scalar.stag))
+  ((interpreter) (implementation shared/scalar.stag))))

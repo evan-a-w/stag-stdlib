@@ -1,0 +1,73 @@
+module S = Core.String
+module Bytes = Core.Bytes
+module C = Core.Char
+module I = Core.Int
+
+let print_bool b = print_endline (Core.Bool.to_string b)
+
+let%expect_test "String.init skips nonpositive lengths and visits each index in order" =
+  let next = Ptr.make 0 in
+  let visit i =
+    match I.equal i next.* with
+    | false -> raise (Invalid_argument "unexpected index")
+    | true ->
+      next.* <- I.succ i;
+      S.get "abc" i
+  in
+  print_bool (S.is_empty (S.init (I.neg 1) visit));
+  print_bool (S.is_empty (S.init 0 visit));
+  print_endline (S.init 3 visit);
+  [%expect {|
+    true
+    true
+    abc
+    |}]
+
+let%expect_test "Bytes string snapshots and range checks" =
+  print_bool (S.is_empty (Bytes.to_string (Bytes.create 0)));
+  let b = Bytes.of_string "abc" in
+  let snapshot (src : Bytes.t @ local read_only) = Bytes.to_string src in
+  let full = snapshot b in
+  let part = Bytes.sub_string b 1 2 in
+  Bytes.set b 1 'x';
+  print_endline full;
+  print_endline part;
+  print_bool (S.is_empty (Bytes.sub_string b 3 0));
+  let invalid pos len =
+    match Bytes.sub_string b pos len with
+    | exception Invalid_argument _ -> true
+    | _ -> false
+  in
+  print_bool (invalid (I.neg 1) 0);
+  print_bool (invalid 0 (I.neg 1));
+  print_bool (invalid 2 2);
+  [%expect {|
+    true
+    abc
+    bc
+    true
+    true
+    true
+    true
+    |}]
+
+let%expect_test "64 KiB with every byte value" =
+  let n = 65536 in
+  let byte i = C.of_code_exn (I.rem i 256) in
+  let s = S.init n byte in
+  let check i =
+    match I.lt i n with
+    | false -> true
+    | true ->
+      match C.equal (S.get s i) (byte i) with
+      | false -> false
+      | true -> check (I.succ i)
+  in
+  print_bool (I.equal (S.length s) n);
+  print_bool (check 0);
+  print_bool (S.equal s (Bytes.to_string (Bytes.init n byte)));
+  [%expect {|
+    true
+    true
+    true
+    |}]
