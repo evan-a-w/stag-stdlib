@@ -1,0 +1,103 @@
+(* GC-free flat shared-memory slabs backed by POSIX shm_open+mmap or Win32
+   CreateFileMappingW+MapViewOfFile on [--target=native].
+
+   Cross-process sharing (e.g. passing [token] to [Parallel.Pool.with_pool]
+   worker processes) requires [--target=native]. On JS (both Node and Browser)
+   and the Interpreter, this library uses an in-process slab registry compatible
+   with same-process handles and [Parallel.Pool.with_inline_pool]. *)
+
+type t
+type slab = t
+type token
+
+implicit module Token_wire : Parallel.Wire.S with type t = token
+
+(* Allocate a new zero-initialized shared-memory slab of [byte_len] bytes.
+   Raises [Invalid_argument] if [byte_len <= 0], or [Sys_error] on OS failure. *)
+val create : int -> t
+
+(* Attach to an existing slab by [token] with read-write or read-only access.
+   Raises [Invalid_argument] if [token] has invalid length, or [Sys_error] on OS failure. *)
+val open_rw : token -> t
+val open_ro : token -> t
+
+(* Idempotently unmap and release [slab]. Sets the live byte length to 0 before
+   unmapping so any stale handle or [View.t] raises [Invalid_argument] cleanly. *)
+val close : t -> unit
+
+(* Immediately unlink the creator's OS shared-memory name on POSIX (sealing it
+   against further [open_rw]/[open_ro] while keeping existing mappings alive).
+   Idempotent; clean no-op on Windows where the kernel refcounts section objects. *)
+val unlink_name : t @ _[<= writable] -> unit
+
+val with_create : int -> (t @ local -> 'r) @ local -> 'r
+val with_open_rw : token -> (t @ local -> 'r) @ local -> 'r
+val with_open_ro : token -> (t @ local read_only -> 'r) @ local -> 'r
+
+val token : t @ _ -> token
+val byte_len : t @ _ -> int
+val is_closed : t @ _ -> bool
+
+(* Raw byte-offset unboxed scalar accessors (bounds, closed, and writability checked). *)
+val get_u8 : t @ _ -> int -> u8
+val set_u8 : t @ _[<= writable] -> int -> u8 -> unit
+val get_i8 : t @ _ -> int -> i8
+val set_i8 : t @ _[<= writable] -> int -> i8 -> unit
+val get_u16 : t @ _ -> int -> u16
+val set_u16 : t @ _[<= writable] -> int -> u16 -> unit
+val get_i16 : t @ _ -> int -> i16
+val set_i16 : t @ _[<= writable] -> int -> i16 -> unit
+val get_u32 : t @ _ -> int -> u32
+val set_u32 : t @ _[<= writable] -> int -> u32 -> unit
+val get_i32 : t @ _ -> int -> i32
+val set_i32 : t @ _[<= writable] -> int -> i32 -> unit
+val get_u64 : t @ _ -> int -> u64
+val set_u64 : t @ _[<= writable] -> int -> u64 -> unit
+val get_i64 : t @ _ -> int -> i64
+val set_i64 : t @ _[<= writable] -> int -> i64 -> unit
+val get_f32 : t @ _ -> int -> f32
+val set_f32 : t @ _[<= writable] -> int -> f32 -> unit
+val get_f64 : t @ _ -> int -> f64
+val set_f64 : t @ _[<= writable] -> int -> f64 -> unit
+
+(* Bulk memory operations (overlapping-safe [blit]). *)
+val fill_zero : t @ _[<= writable] -> int -> int -> unit
+val fill_u8 : t @ _[<= writable] -> int -> int -> u8 -> unit
+val blit : t @ _ -> int -> t @ _[<= writable] -> int -> int -> unit
+val copy_from_string : t @ _[<= writable] -> int -> string @ _ -> int -> int -> unit
+val copy_to_string : t @ _ -> int -> int -> string
+val copy_from_bytes : t @ _[<= writable] -> int -> Core.Bytes.t @ _ -> int -> int -> unit
+val copy_to_bytes : t @ _ -> int -> Core.Bytes.t @ _[<= writable] -> int -> int -> unit
+
+module Internal : sig
+  type raw_ops['a]
+end
+
+module type Element = sig
+  type t
+  val size : int
+  val align : int
+  val ops : Internal.raw_ops[t]
+end
+
+implicit module U8_elem : Element with type t = u8
+implicit module I8_elem : Element with type t = i8
+implicit module U16_elem : Element with type t = u16
+implicit module I16_elem : Element with type t = i16
+implicit module U32_elem : Element with type t = u32
+implicit module I32_elem : Element with type t = i32
+implicit module U64_elem : Element with type t = u64
+implicit module I64_elem : Element with type t = i64
+implicit module F32_elem : Element with type t = f32
+implicit module F64_elem : Element with type t = f64
+
+module View : sig
+  type t['a]
+
+  val of_slab : {E : Element} -> slab @ 'm[<= gc] -> int -> int -> t[E.t] @ (exclave('m) >= nonportable gc)
+  val length : t['a] @ _ -> int
+  val get : {E : Element} -> t[E.t] @ _[<= gc] -> int -> E.t
+  val set : {E : Element} -> t[E.t] @ _[<= gc writable] -> int -> E.t -> unit
+  val sub : t['a] @ 'm[<= gc] -> int -> int -> t['a] @ (exclave('m) >= nonportable gc)
+  val split_at : t['a] @ 'm[<= gc] -> int -> (t['a] * t['a]) @ (exclave('m) >= nonportable gc)
+end

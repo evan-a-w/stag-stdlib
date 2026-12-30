@@ -1,0 +1,257 @@
+(* Real multi-process end-to-end test: Shm + Parallel.Pool polling + Token_wire + Shm.View SoA. *)
+
+module P = Parallel.Pool
+module W = Parallel.Wire
+module S = Core.String
+module L = Core.List
+module Shm = Shm.Shm
+module V = Shm.View
+
+let assert_true msg cond =
+  match cond with
+  | true -> ()
+  | false -> raise (Failure (S.append "ASSERTION FAILED: " msg))
+
+(* Worker task 1: writes a disjoint f32 slice [start, start + count) into the SoA slab
+   at byte_off = 0, returning (worker_pid, count). Uses implicit Shm.Token_wire! *)
+let fill_f32_slice_task = P.task "shm_e2e_fill_f32" (fun (arg : Shm.token * int * int) ->
+  match arg with
+  | tok, start, count ->
+    Shm.with_open_rw tok (fun slab ->
+      let full : V.t[f32] = V.of_slab slab 0 1024 in
+      let slice = V.sub full start count in
+      let loop i =
+        match Int.lt i count with
+        | false -> ()
+        | true ->
+          let idx = Int.add start i in
+          (* Exact binary floats: (idx % 64) * 0.25 + 1.0 *)
+          let base = Int.rem idx 64 in
+          let add_quarters k acc =
+            match Int.equal k 0 with
+            | true -> acc
+            | false -> add_quarters (Int.sub k 1) (F32.add acc 0.25f32)
+          in
+          V.set slice i (add_quarters base 1.0f32);
+          loop (Int.add i 1)
+      in
+      loop 0 [@nontail];
+      (P.pid (), count)))
+
+(* Worker task 2: writes a disjoint i32 slice [start, start + count) into the SoA slab
+   at byte_off = 4096, returning a summary string (heterogeneous handle type!). *)
+let fill_i32_slice_task = P.task "shm_e2e_fill_i32" (fun (arg : Shm.token * int * int) ->
+  match arg with
+  | tok, start, count ->
+    Shm.with_open_rw tok (fun slab ->
+      let full : V.t[i32] = V.of_slab slab 4096 1024 in
+      let slice = V.sub full start count in
+      let loop i =
+        match Int.lt i count with
+        | false -> ()
+        | true ->
+          let idx = Int.add start i in
+          V.set slice i (I32.of_int (Int.add (Int.mul idx 7) 3));
+          loop (Int.add i 1)
+      in
+      loop 0 [@nontail];
+      S.concat ":" ["i32"; Int.to_string (P.pid ()); Int.to_string start; Int.to_string count]))
+
+(* Worker task 3: read-only checksum using Shm.with_open_ro (t @ local read_only) & View. *)
+let verify_ro_task = P.task "shm_e2e_verify_ro" (fun (arg : Shm.token * int * int) ->
+  match arg with
+  | tok, start, count ->
+    Shm.with_open_ro tok (fun ro ->
+      let full : V.t[i32] = V.of_slab ro 4096 1024 in
+      let slice = V.sub full start count in
+      let loop i acc =
+        match Int.lt i count with
+        | false -> acc
+        | true -> loop (Int.add i 1) (Int.add acc (I32.to_int (V.get slice i)))
+      in
+      loop 0 0 [@nontail]))
+
+(* Slow worker task for testing try_await / soft cancel with Shm token. *)
+let slow_touch_task = P.task "shm_e2e_slow_touch" (fun (arg : Shm.token * int) ->
+  match arg with
+  | tok, ms ->
+    let start = P.monotonic_ns () in
+    let target = Int.mul ms 1000000 in
+    let loop (_ : unit) =
+      match Int.lt (Int.sub (P.monotonic_ns ()) start) target with
+      | true -> loop ()
+      | false -> ()
+    in
+    (match Int.gt ms 0, Core.Bool.not (Int.equal (P.pid ()) 0) with
+     | true, true -> loop ()
+     | _ -> ());
+    Shm.with_open_ro tok (fun ro -> Shm.byte_len ro))
+
+let run_suite (_ : unit) =
+  let parent_pid = P.pid () in
+  let is_os = Core.Bool.not (Int.equal parent_pid 0) in
+  (* 8192 bytes: [0..4096) = 1024 x f32, [4096..8192) = 1024 x i32 *)
+  P.with_pool 2 (fun pool ->
+    Shm.with_create 8192 (fun slab ->
+      let tok = Shm.token slab in
+
+      (* 1. Submit 4 disjoint f32 slices + 4 disjoint i32 slices (heterogeneous handles!). *)
+      let hf0 = P.submit pool fill_f32_slice_task (tok, 0, 256) in
+      let hf1 = P.submit pool fill_f32_slice_task (tok, 256, 256) in
+      let hf2 = P.submit pool fill_f32_slice_task (tok, 512, 256) in
+      let hf3 = P.submit pool fill_f32_slice_task (tok, 768, 256) in
+      let hi0 = P.submit pool fill_i32_slice_task (tok, 0, 256) in
+      let hi1 = P.submit pool fill_i32_slice_task (tok, 256, 256) in
+      let hi2 = P.submit pool fill_i32_slice_task (tok, 512, 256) in
+      let hi3 = P.submit pool fill_i32_slice_task (tok, 768, 256) in
+      assert_true "pending_count = 8" (Int.equal (P.pending_count pool) 8);
+
+      (* Drain all 8 heterogeneous handles using Pool.poll + Pool.take_ready / try_await! *)
+      let f_done = [|None; None; None; None|] in
+      let i_done = [|None; None; None; None|] in
+      let f_handles = [|hf0; hf1; hf2; hf3|] in
+      let i_handles = [|hi0; hi1; hi2; hi3|] in
+      let all_done (_ : unit) =
+        let check arr =
+          let loop k =
+            match Int.lt k 4 with
+            | false -> true
+            | true ->
+              match arr.[k] with
+              | None -> false
+              | Some _ -> loop (Int.add k 1)
+          in
+          loop 0
+        in
+        match check f_done, check i_done with
+        | true, true -> true
+        | _ -> false
+      in
+      let pump_loop iter =
+        match all_done () with
+        | true -> ()
+        | false ->
+          assert_true "poll loop bounded" (Int.lt iter 500000);
+          let _ = P.poll pool in
+          let scan_f k =
+            match Int.lt k 4 with
+            | false -> ()
+            | true ->
+              (match f_done.[k] with
+               | Some _ -> ()
+               | None ->
+                 match P.take_ready pool f_handles.[k] with
+                 | Some r -> f_done.[k] <- Some r
+                 | None -> ());
+              scan_f (Int.add k 1)
+          in
+          let scan_i k =
+            match Int.lt k 4 with
+            | false -> ()
+            | true ->
+              (match i_done.[k] with
+               | Some _ -> ()
+               | None ->
+                 let r_opt =
+                   match Int.equal k 0 with
+                   | true -> P.try_await pool i_handles.[k]
+                   | false -> P.take_ready pool i_handles.[k]
+                 in
+                 match r_opt with
+                 | Some r -> i_done.[k] <- Some r
+                 | None -> ());
+              scan_i (Int.add k 1)
+          in
+          scan_f 0;
+          scan_i 0;
+          pump_loop (Int.add iter 1)
+      in
+      pump_loop 0;
+      assert_true "pending_count = 0 after draining 8 slices" (Int.equal (P.pending_count pool) 0);
+
+      (* Verify worker PIDs ran in real child processes on OS backend and all counts = 256. *)
+      let check_f_res k =
+        match Int.lt k 4 with
+        | false -> ()
+        | true ->
+          (match f_done.[k] with
+           | Some (Ok (wpid, cnt)) ->
+             assert_true "f32 slice count = 256" (Int.equal cnt 256);
+             (match is_os with
+              | true -> assert_true "f32 worker ran in child process" (Core.Bool.not (Int.equal wpid parent_pid))
+              | false -> ())
+           | _ -> raise (Failure "f32 worker failed"));
+          check_f_res (Int.add k 1)
+      in
+      check_f_res 0;
+      let check_i_res k =
+        match Int.lt k 4 with
+        | false -> ()
+        | true ->
+          (match i_done.[k] with
+           | Some (Ok s) -> assert_true "i32 reply prefix" (S.starts_with "i32:" s)
+           | _ -> raise (Failure "i32 worker failed"));
+          check_i_res (Int.add k 1)
+      in
+      check_i_res 0;
+
+      (* Verify ALL 1024 f32 values and ALL 1024 i32 values in the parent slab! *)
+      let vf : V.t[f32] = V.of_slab slab 0 1024 in
+      let vi : V.t[i32] = V.of_slab slab 4096 1024 in
+      let add_quarters k acc =
+        match Int.equal k 0 with
+        | true -> acc
+        | false -> add_quarters (Int.sub k 1) (F32.add acc 0.25f32)
+      in
+      let verify_all i expected_i32_sum =
+        match Int.lt i 1024 with
+        | false -> expected_i32_sum
+        | true ->
+          let exp_f = add_quarters (Int.rem i 64) 1.0f32 in
+          let got_f = V.get vf i in
+          assert_true "exact f32 match in parent slab" (F32.equal got_f exp_f);
+          let exp_i = Int.add (Int.mul i 7) 3 in
+          let got_i = I32.to_int (V.get vi i) in
+          assert_true "exact i32 match in parent slab" (Int.equal got_i exp_i);
+          verify_all (Int.add i 1) (Int.add expected_i32_sum exp_i)
+      in
+      let total_expected = verify_all 0 0 [@nontail] in
+
+      (* 2. Verify read-only parallel checksum across workers using wait_any_timeout. *)
+      let hr0 = P.submit pool verify_ro_task (tok, 0, 512) in
+      let hr1 = P.submit pool verify_ro_task (tok, 512, 512) in
+      let ro_sum =
+        match P.wait_any_timeout pool 5000 [hr0; hr1] with
+        | Some (0, Ok s0) ->
+          (match P.await pool hr1 with
+           | Ok s1 -> Int.add s0 s1
+           | _ -> raise (Failure "verify_ro hr1 failed"))
+        | Some (1, Ok s1) ->
+          (match P.await pool hr0 with
+           | Ok s0 -> Int.add s0 s1
+           | _ -> raise (Failure "verify_ro hr0 failed"))
+        | _ -> raise (Failure "verify_ro wait_any_timeout failed")
+      in
+      assert_true "parallel read-only worker checksum matches parent" (Int.equal ro_sum total_expected);
+
+      (* 3. Soft-cancel an in-flight slow Shm task cleanly without killing workers. *)
+      let h_slow = P.submit pool slow_touch_task (tok, (match is_os with true -> 50 | false -> 0)) in
+      P.cancel pool h_slow;
+      assert_true "pending_count = 0 after soft cancel" (Int.equal (P.pending_count pool) 0);
+      (* Follow-up task succeeds cleanly on the healthy pool. *)
+      (match P.await pool (P.submit pool verify_ro_task (tok, 0, 16)) with
+       | Ok _ -> ()
+       | _ -> raise (Failure "follow-up after soft cancel failed"));
+
+      (* 4. unlink_name seals further opens while parent slab stays readable. *)
+      Shm.unlink_name slab;
+      assert_true "parent slab readable after unlink_name" (Int.equal (I32.to_int (V.get vi 1023)) (Int.add (Int.mul 1023 7) 3))));
+
+  print_endline "SHM_E2E_OK"
+
+let _ =
+  let _ = fill_f32_slice_task in
+  let _ = fill_i32_slice_task in
+  let _ = verify_ro_task in
+  let _ = slow_touch_task in
+  P.main run_suite

@@ -45,6 +45,49 @@ val worker_count : pool -> int
 
 val submit : t -> task['a, 'b] -> 'a -> handle['b]
 val await : t -> handle['b] -> result['b, error]
+
+(* Drain all currently-ready worker replies and exits without blocking,
+   dispatch queued jobs, and retire excess idle workers. Returns the number of
+   submitted jobs that newly reached the completed state during this call.
+   Raises [Invalid_argument] if [pool] is closed. *)
+val poll : t -> int
+
+(* Check if [handle] is already completed; if not, pump non-blocking once.
+   Consumes [handle] if and only if [Some _] is returned. Raises
+   [Invalid_argument] if [pool] is closed or [handle] was already consumed,
+   cancelled, or belongs to a different pool. *)
+val try_await : t -> handle['b] -> option[result['b, error]]
+
+(* Pure O(1) check/consume of already-completed results with zero syscalls.
+   Consumes [handle] if and only if [Some _] is returned. Raises
+   [Invalid_argument] if [pool] is closed or [handle] was already consumed,
+   cancelled, or belongs to a different pool. *)
+val take_ready : t -> handle['b] -> option[result['b, error]]
+
 val wait_any : t -> list[handle['b]] -> option[int * result['b, error]]
+
+(* Non-blocking variant of [wait_any]: returns the first ready handle in
+   [handles] without blocking, or [None] if none are ready (or [handles] is
+   empty). Consumes the returned handle iff [Some _]. *)
+val poll_any : t -> list[handle['b]] -> option[int * result['b, error]]
+
+(* Wait up to [timeout_ms] milliseconds for any handle in [handles] to
+   complete. [timeout_ms < 0] blocks indefinitely (like [wait_any]),
+   [timeout_ms = 0] polls without blocking (like [poll_any]), and
+   [timeout_ms > 0] waits using a monotonic deadline. Consumes the returned
+   handle iff [Some _]. *)
+val wait_any_timeout : t -> int -> list[handle['b]] -> option[int * result['b, error]]
+
+(* Soft-cancel a pending [handle]: drops queued work before dispatch, frees an
+   already-completed reply, or marks an in-flight job so its reply is discarded
+   cleanly without killing the worker. Raises [Invalid_argument] if [pool] is
+   closed or [handle] was already consumed, cancelled, or belongs to a
+   different pool. *)
+val cancel : t -> handle['b] -> unit
+
+(* Number of submitted handles on [pool] that have neither been consumed nor
+   cancelled. Raises [Invalid_argument] if [pool] is closed. *)
+val pending_count : t -> int
+
 val map : t -> task['a, 'b] -> list['a] -> list[result['b, error]]
 val map_ok : t -> task['a, 'b] -> list['a] -> result[list['b], error]

@@ -455,3 +455,150 @@ let%expect_test "Pool map, map_ok, submit/await/wait_any, macro fn, exceptions a
     wrong-rejected
     main-guard-ok
   |}]
+
+let label_task = P.task "test_poll_label" (fun (n : int) ->
+  S.append "v=" (Int.to_string (Int.mul n 2)))
+
+let%expect_test "Pool poll, take_ready, try_await, poll_any, wait_any_timeout, cancel, pending_count" =
+  let raises_inv (f : (unit -> 'a) @ local) =
+    match f () with
+    | _ -> false
+    | exception Invalid_argument _ -> true
+  in
+  P.with_inline_pool (fun pool ->
+    let p0 = P.pending_count pool in
+    let hi = P.submit pool sq_task 11 in
+    let hs = P.submit pool label_task 7 in
+    let hc = P.submit pool sq_task 13 in
+    let p3 = P.pending_count pool in
+    let polled = P.poll pool in
+    (* Heterogeneous take_ready and try_await. *)
+    let ri = P.take_ready pool hi in
+    let rs = P.try_await pool hs in
+    (* Double-consume rejected. *)
+    let dbl_take = raises_inv (fun (_ : unit) -> P.take_ready pool hi) in
+    let dbl_try = raises_inv (fun (_ : unit) -> P.try_await pool hs) in
+    let dbl_await = raises_inv (fun (_ : unit) -> P.await pool hi) in
+    (* Soft cancel + double-cancel / consume-after-cancel rejected. *)
+    P.cancel pool hc;
+    let p0_after = P.pending_count pool in
+    let dbl_cancel = raises_inv (fun (_ : unit) -> P.cancel pool hc) in
+    let take_cancelled = raises_inv (fun (_ : unit) -> P.take_ready pool hc) in
+    (* poll_any and wait_any_timeout on empty and non-empty lists. *)
+    let empty_pa =
+      match P.poll_any pool [] with None -> true | Some _ -> false
+    in
+    let empty_wat =
+      match P.wait_any_timeout pool 10 [] with None -> true | Some _ -> false
+    in
+    let ha = P.submit pool sq_task 3 in
+    let hb = P.submit pool sq_task 4 in
+    let pa =
+      match P.poll_any pool [ha; hb] with
+      | Some (0, Ok 9) -> "pa0:9"
+      | _ -> "pa-bad"
+    in
+    let wat =
+      match P.wait_any_timeout pool 50 [hb] with
+      | Some (0, Ok 16) -> "wat0:16"
+      | _ -> "wat-bad"
+    in
+    (* Duplicate handles [hd; hd] and atomic validation on [valid; cancelled]. *)
+    let hd = P.submit pool sq_task 9 in
+    let dup_ok =
+      match P.poll_any pool [hd; hd] with
+      | Some (0, Ok 81) -> raises_inv (fun (_ : unit) -> P.take_ready pool hd)
+      | _ -> false
+    in
+    let h_valid = P.submit pool sq_task 10 in
+    let h_dead = P.submit pool sq_task 11 in
+    P.cancel pool h_dead;
+    let atomic_pa =
+      match P.poll_any pool [h_valid; h_dead] with
+      | _ -> false
+      | exception Invalid_argument msg -> S.starts_with "Parallel.Pool.poll_any:" msg
+    in
+    let atomic_wat =
+      match P.wait_any_timeout pool 10 [h_valid; h_dead] with
+      | _ -> false
+      | exception Invalid_argument msg -> S.starts_with "Parallel.Pool.wait_any_timeout:" msg
+    in
+    let valid_intact =
+      match P.take_ready pool h_valid with
+      | Some (Ok 100) -> true
+      | _ -> false
+    in
+    (* Coexistence with Pool.map while submitted handles remain pending. *)
+    let h_keep = P.submit pool sq_task 5 in
+    let map_ok =
+      match P.map_ok pool sq_task [2; 3] with
+      | Ok [4; 9] -> true
+      | _ -> false
+    in
+    let keep_v =
+      match P.take_ready pool h_keep with
+      | Some (Ok 25) -> 25
+      | _ -> -1
+    in
+    let p_end = P.pending_count pool in
+    print_endline (S.concat " " [
+      Int.to_string p0;
+      Int.to_string p3;
+      Int.to_string polled;
+      (match ri with Some (Ok n) -> Int.to_string n | _ -> "bad");
+      (match rs with Some (Ok s) -> s | _ -> "bad");
+      Core.Bool.to_string dbl_take;
+      Core.Bool.to_string dbl_try;
+      Core.Bool.to_string dbl_await;
+      Int.to_string p0_after;
+      Core.Bool.to_string dbl_cancel;
+      Core.Bool.to_string take_cancelled;
+      Core.Bool.to_string empty_pa;
+      Core.Bool.to_string empty_wat;
+      pa;
+      wat;
+      Core.Bool.to_string dup_ok;
+      Core.Bool.to_string atomic_pa;
+      Core.Bool.to_string atomic_wat;
+      Core.Bool.to_string valid_intact;
+      Core.Bool.to_string map_ok;
+      Int.to_string keep_v;
+      Int.to_string p_end;
+    ]));
+  (* Wrong-pool and closed-pool guards on all new functions. *)
+  let closed_ref = Ptr.make None in
+  P.with_inline_pool (fun p1 ->
+    closed_ref.* <- Some p1;
+    P.with_inline_pool (fun p2 ->
+      let h = P.submit p1 sq_task 2 in
+      let w1 = raises_inv (fun (_ : unit) -> P.take_ready p2 h) in
+      let w2 = raises_inv (fun (_ : unit) -> P.try_await p2 h) in
+      let w3 = raises_inv (fun (_ : unit) -> P.poll_any p2 [h]) in
+      let w4 = raises_inv (fun (_ : unit) -> P.wait_any_timeout p2 5 [h]) in
+      let w5 = raises_inv (fun (_ : unit) -> P.cancel p2 h) in
+      P.cancel p1 h;
+      print_endline (S.concat " " [
+        Core.Bool.to_string w1;
+        Core.Bool.to_string w2;
+        Core.Bool.to_string w3;
+        Core.Bool.to_string w4;
+        Core.Bool.to_string w5;
+      ])));
+  (match closed_ref.* with
+   | None -> ()
+   | Some cp ->
+     let c1 = raises_inv (fun (_ : unit) -> P.poll cp) in
+     let c2 = raises_inv (fun (_ : unit) -> P.pending_count cp) in
+     let c3 = raises_inv (fun (_ : unit) -> P.poll_any cp []) in
+     let c4 = raises_inv (fun (_ : unit) -> P.wait_any_timeout cp 5 []) in
+     print_endline (S.concat " " [
+       Core.Bool.to_string c1;
+       Core.Bool.to_string c2;
+       Core.Bool.to_string c3;
+       Core.Bool.to_string c4;
+     ]));
+  [%expect {|
+    0 3 0 121 v=14 true true true 0 true true true true pa0:9 wat0:16 true true true true true 25 0
+    true true true true true
+    true true true true
+  |}]

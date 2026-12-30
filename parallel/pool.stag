@@ -236,13 +236,44 @@ let await (p : t) (h : handle['b]) : result['b, error] =
   | res -> T.release_buf p.raw rx; res
   | exception e -> T.release_buf p.raw rx; raise e
 
-let wait_any (p : t) (handles : list[handle['b]]) : option[int * result['b, error]] =
-  check_open p "wait_any";
-  L.iter (fun h -> check_handle p h "wait_any") handles;
+let poll (p : t) : int =
+  check_open p "poll";
+  T.poll p.raw
+
+let try_await (p : t) (h : handle['b]) : option[result['b, error]] =
+  check_open p "try_await";
+  check_handle p h "try_await";
+  let rx = T.acquire_buf p.raw in
+  match
+    match T.try_await_buf p.raw h.job_id rx with
+    | None -> None
+    | Some (Error e) -> Some (Error (lift_error e))
+    | Some (Ok ()) -> Some (decode_reply_buf rx h.read_rep)
+  with
+  | res -> T.release_buf p.raw rx; res
+  | exception e -> T.release_buf p.raw rx; raise e
+
+let take_ready (p : t) (h : handle['b]) : option[result['b, error]] =
+  check_open p "take_ready";
+  check_handle p h "take_ready";
+  let rx = T.acquire_buf p.raw in
+  match
+    match T.take_ready_buf p.raw h.job_id rx with
+    | None -> None
+    | Some (Error e) -> Some (Error (lift_error e))
+    | Some (Ok ()) -> Some (decode_reply_buf rx h.read_rep)
+  with
+  | res -> T.release_buf p.raw rx; res
+  | exception e -> T.release_buf p.raw rx; raise e
+
+let wait_any_impl (p : t) (op : string) (timeout_ms : int) (handles : list[handle['b]]) :
+    option[int * result['b, error]] =
+  check_open p op;
+  L.iter (fun h -> check_handle p h op) handles;
   let ids = L.map (fun (h : handle['b]) -> h.job_id) handles in
   let rx = T.acquire_buf p.raw in
   match
-    match T.wait_any_buf p.raw ids rx with
+    match T.wait_any_timeout_buf p.raw op timeout_ms ids rx with
     | None -> None
     | Some (idx, Error e) -> Some (idx, Error (lift_error e))
     | Some (idx, Ok ()) ->
@@ -251,6 +282,25 @@ let wait_any (p : t) (handles : list[handle['b]]) : option[int * result['b, erro
   with
   | res -> T.release_buf p.raw rx; res
   | exception e -> T.release_buf p.raw rx; raise e
+
+let wait_any (p : t) (handles : list[handle['b]]) : option[int * result['b, error]] =
+  wait_any_impl p "wait_any" (-1) handles
+
+let poll_any (p : t) (handles : list[handle['b]]) : option[int * result['b, error]] =
+  wait_any_impl p "poll_any" 0 handles
+
+let wait_any_timeout (p : t) (timeout_ms : int) (handles : list[handle['b]]) :
+    option[int * result['b, error]] =
+  wait_any_impl p "wait_any_timeout" timeout_ms handles
+
+let cancel (p : t) (h : handle['b]) : unit =
+  check_open p "cancel";
+  check_handle p h "cancel";
+  T.cancel p.raw h.job_id
+
+let pending_count (p : t) : int =
+  check_open p "pending_count";
+  T.pending_count p.raw
 
 let map (p : t) (t_ : task['a, 'b]) (items : list['a]) : list[result['b, error]] =
   check_open p "map";

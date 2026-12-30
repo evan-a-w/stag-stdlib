@@ -1,0 +1,492 @@
+module P = Sys
+module W = Parallel.Wire
+module S = Core.String
+
+type t = {
+  handle : P.handle;
+  name : string @@ global gc;
+  len : ptr[int];
+  writable : bool;
+  closed : ptr[bool];
+}
+
+type slab = t
+
+type token = {
+  tok_name : string;
+  tok_byte_len : int;
+}
+
+implicit module Token_wire : W.S with type t = token = struct
+  type t = token
+
+  let write (w : W.Writer.t @ local) (tok : token) =
+    W.Writer.string w tok.tok_name;
+    W.Writer.uvarint w tok.tok_byte_len
+
+  let read (r : W.Reader.t @ local) : token =
+    let name = W.Reader.string r in
+    let len = W.Reader.nat r in
+    {tok_name = name; tok_byte_len = len}
+end
+
+let create byte_len : t =
+  match Int.le byte_len 0 with
+  | true -> raise (Invalid_argument "Shm.create: byte_len must be > 0")
+  | false ->
+    match P.create byte_len with
+    | Ok (handle, name) ->
+      {
+        handle = handle;
+        name = name;
+        len = Ptr.make byte_len;
+        writable = true;
+        closed = Ptr.make false;
+      }
+    | Error msg -> raise (Sys_error (S.append "Shm.create: " msg))
+
+let open_impl (tok : token) writable op : t =
+  match Int.le tok.tok_byte_len 0 with
+  | true -> raise (Invalid_argument (S.concat "" ["Shm."; op; ": invalid token byte_len"]))
+  | false ->
+    match P.open_slab tok.tok_name tok.tok_byte_len writable with
+    | Ok handle ->
+      {
+        handle = handle;
+        name = tok.tok_name;
+        len = Ptr.make tok.tok_byte_len;
+        writable = writable;
+        closed = Ptr.make false;
+      }
+    | Error msg -> raise (Sys_error (S.concat "" ["Shm."; op; ": "; msg]))
+
+let open_rw (tok : token) : t = open_impl tok true "open_rw"
+let open_ro (tok : token) : t = open_impl tok false "open_ro"
+
+let close (s : t) : unit =
+  match s.closed.* with
+  | true -> ()
+  | false ->
+    s.len.* <- 0;
+    s.closed.* <- true;
+    match P.close s.handle with
+    | Ok () -> ()
+    | Error msg -> raise (Sys_error (S.append "Shm.close: " msg))
+
+let unlink_name s =
+  match s.closed.* with
+  | true -> raise (Invalid_argument "Shm.unlink_name: slab is closed")
+  | false ->
+    match P.unlink_name s.handle with
+    | Ok () -> ()
+    | Error msg -> raise (Sys_error (S.append "Shm.unlink_name: " msg))
+
+let with_slab (s : t) (f : (t @ local -> 'r) @ local) : 'r =
+  match f s with
+  | res -> close s; res
+  | exception e ->
+    (match close s with
+     | () -> ()
+     | exception _ -> ());
+    raise e
+
+let with_create byte_len (f : (t @ local -> 'r) @ local) : 'r =
+  with_slab (create byte_len) f
+
+let with_open_rw (tok : token) (f : (t @ local -> 'r) @ local) : 'r =
+  with_slab (open_rw tok) f
+
+let with_open_ro (tok : token) (f : (t @ local read_only -> 'r) @ local) : 'r =
+  let s = open_ro tok in
+  match f s with
+  | res -> close s; res
+  | exception e ->
+    (match close s with
+     | () -> ()
+     | exception _ -> ());
+    raise e
+
+let token s =
+  match s.closed.* with
+  | true -> raise (Invalid_argument "Shm.token: slab is closed")
+  | false -> {tok_name = s.name; tok_byte_len = s.len.*}
+
+let byte_len s = s.len.*
+let is_closed s = s.closed.*
+
+let check_scalar_read s byte_off width op =
+  let n = s.len.* in
+  match Int.lt n width with
+  | true ->
+    (match Int.equal n 0 with
+     | true -> raise (Invalid_argument (S.concat "" ["Shm."; op; ": slab is closed"]))
+     | false -> raise (Invalid_argument (S.concat "" ["Shm."; op; ": byte offset out of bounds"])))
+  | false ->
+    match Int.ugt byte_off (Int.sub n width) with
+    | false -> ()
+    | true -> raise (Invalid_argument (S.concat "" ["Shm."; op; ": byte offset out of bounds"]))
+
+let check_scalar_write s byte_off width op =
+  let n = s.len.* in
+  match Int.equal n 0 with
+  | true -> raise (Invalid_argument (S.concat "" ["Shm."; op; ": slab is closed"]))
+  | false ->
+    match s.writable with
+    | false -> raise (Invalid_argument (S.concat "" ["Shm."; op; ": slab is read-only"]))
+    | true ->
+      match Int.lt n width with
+      | true -> raise (Invalid_argument (S.concat "" ["Shm."; op; ": byte offset out of bounds"]))
+      | false ->
+        match Int.ugt byte_off (Int.sub n width) with
+        | false -> ()
+        | true -> raise (Invalid_argument (S.concat "" ["Shm."; op; ": byte offset out of bounds"]))
+
+let check_range_read s byte_off len op =
+  let n = s.len.* in
+  match Int.equal n 0 with
+  | true -> raise (Invalid_argument (S.concat "" ["Shm."; op; ": slab is closed"]))
+  | false ->
+    match Int.lt len 0, Int.gt len n with
+    | false, false ->
+      (match Int.ugt byte_off (Int.sub n len) with
+       | false -> ()
+       | true -> raise (Invalid_argument (S.concat "" ["Shm."; op; ": range out of bounds"])))
+    | _ -> raise (Invalid_argument (S.concat "" ["Shm."; op; ": range out of bounds"]))
+
+let check_range_write s byte_off len op =
+  let n = s.len.* in
+  match Int.equal n 0 with
+  | true -> raise (Invalid_argument (S.concat "" ["Shm."; op; ": slab is closed"]))
+  | false ->
+    match s.writable with
+    | false -> raise (Invalid_argument (S.concat "" ["Shm."; op; ": slab is read-only"]))
+    | true -> check_range_read s byte_off len op
+
+let check_ext_range total off len op =
+  match Int.lt len 0, Int.gt len total with
+  | false, false ->
+    (match Int.ugt off (Int.sub total len) with
+     | false -> ()
+     | true -> raise (Invalid_argument (S.concat "" ["Shm."; op; ": source/dest range out of bounds"])))
+  | _ -> raise (Invalid_argument (S.concat "" ["Shm."; op; ": source/dest range out of bounds"]))
+
+let get_u8 s off =
+  check_scalar_read s off 1 "get_u8";
+  P.get_u8 s.handle off
+
+let set_u8 s off v =
+  check_scalar_write s off 1 "set_u8";
+  P.set_u8 s.handle off v
+
+let get_i8 s off =
+  check_scalar_read s off 1 "get_i8";
+  P.get_i8 s.handle off
+
+let set_i8 s off v =
+  check_scalar_write s off 1 "set_i8";
+  P.set_i8 s.handle off v
+
+let get_u16 s off =
+  check_scalar_read s off 2 "get_u16";
+  P.get_u16 s.handle off
+
+let set_u16 s off v =
+  check_scalar_write s off 2 "set_u16";
+  P.set_u16 s.handle off v
+
+let get_i16 s off =
+  check_scalar_read s off 2 "get_i16";
+  P.get_i16 s.handle off
+
+let set_i16 s off v =
+  check_scalar_write s off 2 "set_i16";
+  P.set_i16 s.handle off v
+
+let get_u32 s off =
+  check_scalar_read s off 4 "get_u32";
+  P.get_u32 s.handle off
+
+let set_u32 s off v =
+  check_scalar_write s off 4 "set_u32";
+  P.set_u32 s.handle off v
+
+let get_i32 s off =
+  check_scalar_read s off 4 "get_i32";
+  P.get_i32 s.handle off
+
+let set_i32 s off v =
+  check_scalar_write s off 4 "set_i32";
+  P.set_i32 s.handle off v
+
+let get_u64 s off =
+  check_scalar_read s off 8 "get_u64";
+  P.get_u64 s.handle off
+
+let set_u64 s off v =
+  check_scalar_write s off 8 "set_u64";
+  P.set_u64 s.handle off v
+
+let get_i64 s off =
+  check_scalar_read s off 8 "get_i64";
+  P.get_i64 s.handle off
+
+let set_i64 s off v =
+  check_scalar_write s off 8 "set_i64";
+  P.set_i64 s.handle off v
+
+let get_f32 s off =
+  check_scalar_read s off 4 "get_f32";
+  P.get_f32 s.handle off
+
+let set_f32 s off v =
+  check_scalar_write s off 4 "set_f32";
+  P.set_f32 s.handle off v
+
+let get_f64 s off =
+  check_scalar_read s off 8 "get_f64";
+  P.get_f64 s.handle off
+
+let set_f64 s off v =
+  check_scalar_write s off 8 "set_f64";
+  P.set_f64 s.handle off v
+
+let fill_zero s off len =
+  check_range_write s off len "fill_zero";
+  P.fill_zero s.handle off len
+
+let fill_u8 s off len v =
+  check_range_write s off len "fill_u8";
+  P.fill_u8 s.handle off len v
+
+let blit src src_off dst dst_off len =
+  check_range_read src src_off len "blit";
+  check_range_write dst dst_off len "blit";
+  P.blit src.handle src_off dst.handle dst_off len
+
+let copy_from_string dst dst_off src src_off len =
+  check_range_write dst dst_off len "copy_from_string";
+  check_ext_range (String.length src) src_off len "copy_from_string";
+  P.copy_from_string dst.handle dst_off src src_off len
+
+let copy_to_string src src_off len =
+  check_range_read src src_off len "copy_to_string";
+  P.copy_to_string src.handle src_off len
+
+let copy_from_bytes dst dst_off src src_off len =
+  check_range_write dst dst_off len "copy_from_bytes";
+  check_ext_range (Core.Bytes.length src) src_off len "copy_from_bytes";
+  let h = dst.handle in
+  let loop i =
+    match Int.lt i len with
+    | false -> ()
+    | true ->
+      P.set_u8 h (Int.add dst_off i) (U8.of_int (Char.code (Core.Bytes.get src (Int.add src_off i))));
+      loop (Int.add i 1)
+  in
+  loop 0 [@nontail]
+
+let copy_to_bytes src src_off dst dst_off len =
+  check_range_read src src_off len "copy_to_bytes";
+  check_ext_range (Core.Bytes.length dst) dst_off len "copy_to_bytes";
+  let h = src.handle in
+  let loop i =
+    match Int.lt i len with
+    | false -> ()
+    | true ->
+      Core.Bytes.set dst (Int.add dst_off i) (Core.Char.of_code_exn (U8.to_int (P.get_u8 h (Int.add src_off i))));
+      loop (Int.add i 1)
+  in
+  loop 0 [@nontail]
+
+module Internal = struct
+  type raw_ops['a] = {
+    op_size : int;
+    op_align : int;
+    op_get : P.handle @ local read_only -> (int -> 'a) @ local;
+    op_set : P.handle @ local -> (int -> ('a -> unit) @ local) @ local;
+  }
+end
+
+module type Element = sig
+  type t
+  val size : int
+  val align : int
+  val ops : Internal.raw_ops[t]
+end
+
+implicit module U8_elem : Element with type t = u8 = struct
+  type t = u8
+  let size = 1
+  let align = 1
+  let ops : Internal.raw_ops[u8] = {op_size = 1; op_align = 1; op_get = P.get_u8; op_set = P.set_u8}
+end
+
+implicit module I8_elem : Element with type t = i8 = struct
+  type t = i8
+  let size = 1
+  let align = 1
+  let ops : Internal.raw_ops[i8] = {op_size = 1; op_align = 1; op_get = P.get_i8; op_set = P.set_i8}
+end
+
+implicit module U16_elem : Element with type t = u16 = struct
+  type t = u16
+  let size = 2
+  let align = 2
+  let ops : Internal.raw_ops[u16] = {op_size = 2; op_align = 2; op_get = P.get_u16; op_set = P.set_u16}
+end
+
+implicit module I16_elem : Element with type t = i16 = struct
+  type t = i16
+  let size = 2
+  let align = 2
+  let ops : Internal.raw_ops[i16] = {op_size = 2; op_align = 2; op_get = P.get_i16; op_set = P.set_i16}
+end
+
+implicit module U32_elem : Element with type t = u32 = struct
+  type t = u32
+  let size = 4
+  let align = 4
+  let ops : Internal.raw_ops[u32] = {op_size = 4; op_align = 4; op_get = P.get_u32; op_set = P.set_u32}
+end
+
+implicit module I32_elem : Element with type t = i32 = struct
+  type t = i32
+  let size = 4
+  let align = 4
+  let ops : Internal.raw_ops[i32] = {op_size = 4; op_align = 4; op_get = P.get_i32; op_set = P.set_i32}
+end
+
+implicit module U64_elem : Element with type t = u64 = struct
+  type t = u64
+  let size = 8
+  let align = 8
+  let ops : Internal.raw_ops[u64] = {op_size = 8; op_align = 8; op_get = P.get_u64; op_set = P.set_u64}
+end
+
+implicit module I64_elem : Element with type t = i64 = struct
+  type t = i64
+  let size = 8
+  let align = 8
+  let ops : Internal.raw_ops[i64] = {op_size = 8; op_align = 8; op_get = P.get_i64; op_set = P.set_i64}
+end
+
+implicit module F32_elem : Element with type t = f32 = struct
+  type t = f32
+  let size = 4
+  let align = 4
+  let ops : Internal.raw_ops[f32] = {op_size = 4; op_align = 4; op_get = P.get_f32; op_set = P.set_f32}
+end
+
+implicit module F64_elem : Element with type t = f64 = struct
+  type t = f64
+  let size = 8
+  let align = 8
+  let ops : Internal.raw_ops[f64] = {op_size = 8; op_align = 8; op_get = P.get_f64; op_set = P.set_f64}
+end
+
+module View = struct
+  type t['a] = {
+    v_handle : P.handle;
+    v_owner_len : ptr[int];
+    v_writable : bool;
+    v_byte_off : int;
+    v_len : int;
+    v_elem_size : int;
+  }
+
+  let of_slab {E : Element} s byte_off count =
+    let n = s.len.* in
+    match Int.equal n 0 with
+    | true -> raise (Invalid_argument "Shm.View.of_slab: slab is closed")
+    | false ->
+      let elem_size = E.ops.op_size in
+      let elem_align = E.ops.op_align in
+      (match Int.lt byte_off 0, Int.gt byte_off n with
+       | false, false -> ()
+       | _ -> raise (Invalid_argument "Shm.View.of_slab: byte offset out of bounds"));
+      (match Int.equal (Int.rem byte_off elem_align) 0 with
+       | true -> ()
+       | false -> raise (Invalid_argument "Shm.View.of_slab: byte offset is not aligned"));
+      (match Int.lt count 0 with
+       | true -> raise (Invalid_argument "Shm.View.of_slab: negative element count")
+       | false -> ());
+      let max_count = Int.div (Int.sub n byte_off) elem_size in
+      match Int.gt count max_count with
+      | true -> raise (Invalid_argument "Shm.View.of_slab: view exceeds slab bounds")
+      | false ->
+        {
+          v_handle = s.handle;
+          v_owner_len = s.len;
+          v_writable = s.writable;
+          v_byte_off = byte_off;
+          v_len = count;
+          v_elem_size = elem_size;
+        }
+
+  let length v = v.v_len
+
+  let get {E : Element} v idx =
+    match Int.gt v.v_owner_len.* 0 with
+    | false -> raise (Invalid_argument "Shm.View.get: backing slab is closed")
+    | true ->
+      match Int.ult idx v.v_len with
+      | false -> raise (Invalid_argument "Shm.View.get: index out of bounds")
+      | true ->
+        E.ops.op_get v.v_handle (Int.add v.v_byte_off (Int.mul idx E.ops.op_size)) [@nontail]
+
+  let set {E : Element} v idx x =
+    match Int.gt v.v_owner_len.* 0 with
+    | false -> raise (Invalid_argument "Shm.View.set: backing slab is closed")
+    | true ->
+      match v.v_writable with
+      | false -> raise (Invalid_argument "Shm.View.set: backing slab is read-only")
+      | true ->
+        match Int.ult idx v.v_len with
+        | false -> raise (Invalid_argument "Shm.View.set: index out of bounds")
+        | true ->
+          E.ops.op_set v.v_handle (Int.add v.v_byte_off (Int.mul idx E.ops.op_size)) x [@nontail]
+
+  let sub v start count =
+    match Int.gt v.v_owner_len.* 0 with
+    | false -> raise (Invalid_argument "Shm.View.sub: backing slab is closed")
+    | true ->
+      match Int.lt start 0, Int.gt start v.v_len, Int.lt count 0 with
+      | false, false, false ->
+        (match Int.gt count (Int.sub v.v_len start) with
+         | true -> raise (Invalid_argument "Shm.View.sub: range out of bounds")
+         | false ->
+           {
+             v_handle = v.v_handle;
+             v_owner_len = v.v_owner_len;
+             v_writable = v.v_writable;
+             v_byte_off = Int.add v.v_byte_off (Int.mul start v.v_elem_size);
+             v_len = count;
+             v_elem_size = v.v_elem_size;
+           })
+      | _ -> raise (Invalid_argument "Shm.View.sub: range out of bounds")
+
+  let split_at v mid =
+    match Int.gt v.v_owner_len.* 0 with
+    | false -> raise (Invalid_argument "Shm.View.split_at: backing slab is closed")
+    | true ->
+      match Int.lt mid 0, Int.gt mid v.v_len with
+      | false, false ->
+        let left = {
+          v_handle = v.v_handle;
+          v_owner_len = v.v_owner_len;
+          v_writable = v.v_writable;
+          v_byte_off = v.v_byte_off;
+          v_len = mid;
+          v_elem_size = v.v_elem_size;
+        } in
+        let right = {
+          v_handle = v.v_handle;
+          v_owner_len = v.v_owner_len;
+          v_writable = v.v_writable;
+          v_byte_off = Int.add v.v_byte_off (Int.mul mid v.v_elem_size);
+          v_len = Int.sub v.v_len mid;
+          v_elem_size = v.v_elem_size;
+        } in
+        (left, right)
+      | _ -> raise (Invalid_argument "Shm.View.split_at: index out of bounds")
+end

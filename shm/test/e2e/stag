@@ -1,0 +1,1 @@
+(executable (name shm_e2e) (libraries shm parallel))

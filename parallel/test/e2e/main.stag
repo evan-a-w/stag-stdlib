@@ -84,6 +84,9 @@ let crash_task = P.task "crash_task" (fun (x : int) ->
 
 let fast_add_task = .~(P.fn .< fun (r : pair_req) -> Int.add (Int.mul r.a 3) r.b >.)
 
+let poll_label_task = P.task "poll_label_task" (fun (x : int) ->
+  S.append "lbl:" (Int.to_string (Int.mul x 10)))
+
 let slow_pid_task = P.task "slow_pid_task" (fun (ms : int) ->
   let start = P.monotonic_ns () in
   let target_ns = Int.mul ms 1000000 in
@@ -897,6 +900,263 @@ let run_suite (_ : unit) =
       assert_true "bounded-lag decoded all 20" (Int.equal lag_decoded.* 20);
       assert_true "bounded-lag max_lag <= 3 (workers + 1)" (Int.le lag_max.* 3));
 
+  (* 13. Non-blocking polling (poll, take_ready, try_await, poll_any, wait_any_timeout),
+     soft cancel (queued, completed, AND in-flight), pending_count, and coexistence
+     with set_target_workers & Pool.map on real OS worker processes. *)
+  P.with_pool 2 (fun pool ->
+    let wait_ms ms = match is_os_backend with true -> ms | false -> 0 in
+    let expect_workers n = match is_os_backend with true -> n | false -> 0 in
+    let raises_inv (f : (unit -> 'a) @ local) =
+      match f () with
+      | _ -> false
+      | exception Invalid_argument _ -> true
+    in
+    let spin_poll_until (ready : (unit -> bool) @ local) max_iters =
+      let loop i =
+        match ready () with
+        | true -> true
+        | false ->
+          match Int.ge i max_iters with
+          | true -> false
+          | false ->
+            let _ = P.poll pool in
+            loop (Int.add i 1)
+      in
+      loop 0 [@nontail]
+    in
+    assert_true "pending_count starts at 0" (Int.equal (P.pending_count pool) 0);
+
+    (* 13a. poll + take_ready on heterogeneous handles (int * int) and string. *)
+    let hi = P.submit pool slow_pid_task (wait_ms 40) in
+    let hs = P.submit pool poll_label_task 7 in
+    assert_true "pending_count = 2 after heterogeneous submits" (Int.equal (P.pending_count pool) 2);
+    let got_i = Ptr.make None in
+    let got_s = Ptr.make None in
+    let drained =
+      spin_poll_until
+        (fun (_ : unit) ->
+           (match got_i.* with
+            | None ->
+              (match P.take_ready pool hi with
+               | Some r -> got_i.* <- Some r
+               | None -> ())
+            | Some _ -> ());
+           (match got_s.* with
+            | None ->
+              (match P.take_ready pool hs with
+               | Some r -> got_s.* <- Some r
+               | None -> ())
+            | Some _ -> ());
+           match got_i.*, got_s.* with
+           | Some _, Some _ -> true
+           | _ -> false)
+        500000
+    in
+    assert_true "poll+take_ready drained heterogeneous handles" drained;
+    (match got_i.*, got_s.* with
+     | Some (Ok (_, vi)), Some (Ok vs) ->
+       assert_true "hetero int result" (Int.equal vi (Int.add (wait_ms 40) 1000));
+       assert_true "hetero string result" (S.equal vs "lbl:70")
+     | _ -> raise (Failure "13a heterogeneous results mismatch"));
+    assert_true "pending_count = 0 after take_ready" (Int.equal (P.pending_count pool) 0);
+    assert_true "double take_ready rejected" (raises_inv (fun (_ : unit) -> P.take_ready pool hi));
+
+    (* 13b. try_await returns None while slow job runs, does NOT consume handle,
+       then returns Some once finished. *)
+    let h_try = P.submit pool slow_pid_task (wait_ms 80) in
+    (match is_os_backend with
+     | true ->
+       (match P.try_await pool h_try with
+        | None -> assert_true "try_await None preserves pending_count" (Int.equal (P.pending_count pool) 1)
+        | Some (Ok (_, v)) -> assert_true "try_await fast finish value" (Int.equal v (Int.add (wait_ms 80) 1000))
+        | Some (Error e) -> raise (Failure (S.append "13b try_await error: " (show_err e))))
+     | false -> ());
+    (match Int.equal (P.pending_count pool) 1 with
+     | false -> ()
+     | true ->
+       let try_res = Ptr.make None in
+       let ok_try =
+         spin_poll_until
+           (fun (_ : unit) ->
+              match P.try_await pool h_try with
+              | Some r -> try_res.* <- Some r; true
+              | None -> false)
+           500000
+       in
+       assert_true "try_await eventually completed" ok_try;
+       match try_res.* with
+       | Some (Ok (_, v)) -> assert_true "try_await exact value" (Int.equal v (Int.add (wait_ms 80) 1000))
+       | _ -> raise (Failure "13b try_await final result mismatch"));
+    assert_true "double try_await rejected" (raises_inv (fun (_ : unit) -> P.try_await pool h_try));
+
+    (* 13c. poll_any & wait_any_timeout (timeout expires returning None, then succeeds). *)
+    assert_true "poll_any empty = None" (match P.poll_any pool [] with None -> true | Some _ -> false);
+    assert_true "wait_any_timeout empty = None"
+      (match P.wait_any_timeout pool 5 [] with None -> true | Some _ -> false);
+    let h_wa = P.submit pool slow_pid_task (wait_ms 120) in
+    let h_wb = P.submit pool slow_pid_task (wait_ms 120) in
+    (match is_os_backend with
+     | false -> ()
+     | true ->
+       assert_true "poll_any returns None while both slow jobs run"
+         (match P.poll_any pool [h_wa; h_wb] with None -> true | Some _ -> false);
+       assert_true "wait_any_timeout 10ms expires cleanly while 120ms jobs run"
+         (match P.wait_any_timeout pool 10 [h_wa; h_wb] with None -> true | Some _ -> false);
+       assert_true "timed-out wait_any_timeout preserves pending_count = 2"
+         (Int.equal (P.pending_count pool) 2));
+    (match P.wait_any_timeout pool 5000 [h_wa; h_wb] with
+     | Some (0, Ok (_, va)) ->
+       assert_true "wait_any_timeout hit 0 value" (Int.equal va (Int.add (wait_ms 120) 1000));
+       (match P.wait_any_timeout pool (-1) [h_wb] with
+        | Some (0, Ok (_, vb)) ->
+          assert_true "wait_any_timeout blocking hit b" (Int.equal vb (Int.add (wait_ms 120) 1000))
+        | _ -> raise (Failure "13c blocking wait_any_timeout b failed"))
+     | Some (1, Ok (_, vb)) ->
+       assert_true "wait_any_timeout hit 1 value" (Int.equal vb (Int.add (wait_ms 120) 1000));
+       (match P.wait_any_timeout pool (-1) [h_wa] with
+        | Some (0, Ok (_, va)) ->
+          assert_true "wait_any_timeout blocking hit a" (Int.equal va (Int.add (wait_ms 120) 1000))
+        | _ -> raise (Failure "13c blocking wait_any_timeout a failed"))
+     | _ -> raise (Failure "13c wait_any_timeout 5000ms failed"));
+    assert_true "pending_count = 0 after wait_any_timeout" (Int.equal (P.pending_count pool) 0);
+
+    (* 13d. Soft cancel across ALL THREE states:
+       (i) already-completed (in pool.completed),
+       (ii) queued (dropped before dispatch),
+       (iii) in-flight (reply discarded cleanly WITHOUT killing worker!). *)
+    (* (i) Already-completed cancel: *)
+    let h_done = P.submit pool fast_add_task {a = 5; b = 6} in
+    let h_done_ready =
+      match is_os_backend with
+      | false -> true
+      | true ->
+        let loop i =
+          match Int.gt (P.poll pool) 0 with
+          | true -> true
+          | false ->
+            match Int.ge i 500000 with
+            | true -> false
+            | false -> loop (Int.add i 1)
+        in
+        loop 0
+    in
+    assert_true "fast job reached completed before cancel" h_done_ready;
+    P.cancel pool h_done;
+    assert_true "pending_count = 0 after cancelling completed job" (Int.equal (P.pending_count pool) 0);
+    assert_true "double cancel rejected" (raises_inv (fun (_ : unit) -> P.cancel pool h_done));
+    assert_true "await cancelled rejected" (raises_inv (fun (_ : unit) -> P.await pool h_done));
+
+    (* (ii) Queued cancel + (iii) In-flight cancel on single-worker cap so PID reuse is deterministic! *)
+    P.set_target_workers pool 1;
+    let base_pid =
+      match P.await pool (P.submit pool slow_pid_task 0) with
+      | Ok (p, _) -> p
+      | Error e -> raise (Failure (S.append "13d base_pid failed: " (show_err e)))
+    in
+    assert_true "pool shrunk to 1 worker before cancel test"
+      (Int.equal (P.worker_count pool) (expect_workers 1));
+    let h_inflight = P.submit pool slow_pid_task (wait_ms 80) in
+    let h_queued_drop = P.submit pool slow_pid_task (wait_ms 5000) in
+    let h_after = P.submit pool fast_add_task {a = 7; b = 2} in
+    assert_true "pending_count = 3 (1 in-flight + 2 queued)" (Int.equal (P.pending_count pool) 3);
+    (* Cancel the 5-second queued job BEFORE dispatch AND cancel the 80ms in-flight job! *)
+    P.cancel pool h_queued_drop;
+    P.cancel pool h_inflight;
+    assert_true "pending_count = 1 after cancelling queued + in-flight" (Int.equal (P.pending_count pool) 1);
+    (* Awaiting h_after completes quickly (proving 5000ms queued job was dropped!) and
+       subsequent slow_pid_task reuses the EXACT same worker PID (proving soft cancel did NOT kill worker!). *)
+    (match P.await pool h_after with
+     | Ok 23 -> ()
+     | _ -> raise (Failure "13d h_after mismatch"));
+    (match P.await pool (P.submit pool slow_pid_task 0) with
+     | Ok (reused_pid, _) ->
+       (match is_os_backend with
+        | true -> assert_true "soft in-flight cancel preserved worker PID (no kill)" (Int.equal reused_pid base_pid)
+        | false -> ())
+     | Error e -> raise (Failure (S.append "13d pid reuse check failed: " (show_err e))));
+
+    (* Coexistence with Pool.map and set_target_workers 0 + queued cancel retiring worker. *)
+    let h_side = P.submit pool fast_add_task {a = 4; b = 9} in
+    (match P.map_ok pool fast_add_task [{a = 1; b = 1}; {a = 2; b = 2}] with
+     | Ok [4; 8] -> ()
+     | _ -> raise (Failure "13e map_ok coexistence mismatch"));
+    (match P.await pool h_side with
+     | Ok 21 -> ()
+     | _ -> raise (Failure "13e side handle after map_ok mismatch"));
+
+    P.set_target_workers pool 0;
+    assert_true "worker_count = 0 at target 0" (Int.equal (P.worker_count pool) 0);
+    let h_t0_inflight = P.submit pool slow_pid_task (wait_ms 60) in
+    let h_t0_queued = P.submit pool slow_pid_task (wait_ms 5000) in
+    P.cancel pool h_t0_queued;
+    P.cancel pool h_t0_inflight;
+    (* Verify Pool.poll returns 0 every time while draining an in-flight cancelled job. *)
+    let cancel_poll_total = Ptr.make 0 in
+    let retired =
+      let loop i =
+        match Int.equal (P.worker_count pool) 0 with
+        | true -> true
+        | false ->
+          match Int.ge i 500000 with
+          | true -> false
+          | false ->
+            cancel_poll_total.* <- Int.add cancel_poll_total.* (P.poll pool);
+            loop (Int.add i 1)
+      in
+      loop 0
+    in
+    assert_true "worker retired to 0 after poll drained cancelled target-0 work" retired;
+    assert_true "poll returns 0 when in-flight cancelled job completes"
+      (Int.equal cancel_poll_total.* 0);
+
+    (* 13f. Pool.poll returns >= 2 in one sweep, duplicate handles [h; h], and
+       atomic failure on [valid; cancelled] in poll_any / wait_any_timeout. *)
+    P.set_target_workers pool 2;
+    let hm1 = P.submit pool fast_add_task {a = 10; b = 1} in
+    let hm2 = P.submit pool fast_add_task {a = 20; b = 2} in
+    (match is_os_backend with
+     | false -> ()
+     | true ->
+       (* Wait 60ms without polling so both workers finish and sit ready in pipes. *)
+       let t0 = P.monotonic_ns () in
+       let rec_wait (_ : unit) =
+         match Int.lt (Int.sub (P.monotonic_ns ()) t0) 60000000 with
+         | true -> rec_wait ()
+         | false -> ()
+       in
+       rec_wait ();
+       let batch_count = P.poll pool in
+       assert_true "single poll sweep returns >= 2 when both workers ready"
+         (Int.ge batch_count 2));
+    (match P.take_ready pool hm1, P.take_ready pool hm2 with
+     | Some (Ok 31), Some (Ok 62) -> ()
+     | _ -> raise (Failure "13f multi-sweep results mismatch"));
+
+    let h_dup = P.submit pool fast_add_task {a = 3; b = 4} in
+    (match P.wait_any_timeout pool 5000 [h_dup; h_dup] with
+     | Some (0, Ok 13) -> ()
+     | _ -> raise (Failure "13f duplicate handle wait_any_timeout mismatch"));
+    assert_true "duplicate handle consumed once" (raises_inv (fun (_ : unit) -> P.take_ready pool h_dup));
+
+    let h_keep_ok = P.submit pool fast_add_task {a = 6; b = 5} in
+    let h_dead = P.submit pool fast_add_task {a = 1; b = 1} in
+    P.cancel pool h_dead;
+    let pa_atomic =
+      match P.poll_any pool [h_keep_ok; h_dead] with
+      | _ -> false
+      | exception Invalid_argument msg -> S.starts_with "Parallel.Pool.poll_any:" msg
+    in
+    let wat_atomic =
+      match P.wait_any_timeout pool 100 [h_keep_ok; h_dead] with
+      | _ -> false
+      | exception Invalid_argument msg -> S.starts_with "Parallel.Pool.wait_any_timeout:" msg
+    in
+    assert_true "poll_any atomic reject on [valid; cancelled]" pa_atomic;
+    assert_true "wait_any_timeout atomic reject on [valid; cancelled]" wat_atomic;
+    (match P.await pool h_keep_ok with
+     | Ok 23 -> ()
+     | _ -> raise (Failure "13f valid handle must remain unconsumed after atomic reject")));
+
   print_endline "PARALLEL_E2E_OK"
 
 let _ =
@@ -906,6 +1166,7 @@ let _ =
   let _ = exn_task in
   let _ = crash_task in
   let _ = fast_add_task in
+  let _ = poll_label_task in
   let _ = slow_pid_task in
   let _ = flaky_task in
   let _ = reentrant_pool_task in
